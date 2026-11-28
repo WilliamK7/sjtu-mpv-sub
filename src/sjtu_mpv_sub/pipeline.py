@@ -25,6 +25,7 @@ from sjtu_mpv_sub.asr import (
 from sjtu_mpv_sub.config import (
     AppConfig,
     get_course_preference,
+    resolve_subtitle_display_mode,
     resolve_tool_paths,
     upsert_course_preference,
 )
@@ -385,6 +386,7 @@ class LecturePipeline:
 
         course_pref = get_course_preference(req.tecl_id, root_dir=self.root_dir)
         effective_view = req.preferred_view or course_pref.preferred_view
+        initial_display_mode = resolve_subtitle_display_mode(self.config.subtitle, effective_view)
         course_pref = upsert_course_preference(
             req.tecl_id,
             CoursePreferenceUpdate(
@@ -506,6 +508,8 @@ class LecturePipeline:
                     audio_edl_path=audio_edl_path if use_separate_audio else None,
                     script_path=self._hud_script_path,
                     thumb_script_path=self._thumb_script_path,
+                    subtitle_display_mode=initial_display_mode,
+                    dock_margin_ratio=self.config.subtitle.dock_margin_ratio,
                 )
                 if self._on_mpv_started:
                     self._on_mpv_started(proc)
@@ -555,6 +559,8 @@ class LecturePipeline:
                 audio_edl_path=audio_edl_path if use_separate_audio else None,
                 script_path=self._hud_script_path,
                 thumb_script_path=self._thumb_script_path,
+                subtitle_display_mode=initial_display_mode,
+                dock_margin_ratio=self.config.subtitle.dock_margin_ratio,
             )
             if self._on_mpv_started:
                 self._on_mpv_started(mpv_proc)

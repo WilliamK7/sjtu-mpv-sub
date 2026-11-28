@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sjtu_mpv_sub.config import SubtitleConfig
+from sjtu_mpv_sub.config import SubtitleConfig, resolve_subtitle_display_mode
 from sjtu_mpv_sub.models import BilingualCue
 from sjtu_mpv_sub.subtitle import format_ass_timestamp, render_ass, wrap_zh_for_ass, write_ass_atomic
 
@@ -83,3 +83,18 @@ def test_write_ass_atomic_writes_utf8_bom(tmp_path) -> None:
     raw = target.read_bytes()
     assert raw.startswith(b"\xef\xbb\xbf")
     assert not target.with_suffix(".ass.tmp").exists()
+
+
+def test_resolve_subtitle_display_mode() -> None:
+    default_cfg = SubtitleConfig()
+    assert default_cfg.layout == "auto"
+    assert default_cfg.dock_margin_ratio == 0.14
+
+    assert resolve_subtitle_display_mode(SubtitleConfig(layout="auto", style="box"), "ppt") == "dock"
+    assert resolve_subtitle_display_mode(SubtitleConfig(layout="auto", style="outline"), "ppt") == "dock"
+    assert resolve_subtitle_display_mode(SubtitleConfig(layout="auto", style="box"), "camera") == "overlay_box"
+    assert resolve_subtitle_display_mode(SubtitleConfig(layout="auto", style="outline"), "camera") == "overlay_outline"
+
+    assert resolve_subtitle_display_mode(SubtitleConfig(layout="dock", style="box"), "camera") == "dock"
+    assert resolve_subtitle_display_mode(SubtitleConfig(layout="overlay", style="box"), "ppt") == "overlay_box"
+    assert resolve_subtitle_display_mode(SubtitleConfig(layout="overlay", style="outline"), "ppt") == "overlay_outline"

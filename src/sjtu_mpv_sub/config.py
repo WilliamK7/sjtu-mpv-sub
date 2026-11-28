@@ -11,7 +11,15 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, Field
 
-from sjtu_mpv_sub.models import BilingualOrder, CoursePreference, CoursePreferenceUpdate, SubtitleStyle
+from sjtu_mpv_sub.models import (
+    BilingualOrder,
+    CoursePreference,
+    CoursePreferenceUpdate,
+    SubtitleDisplayMode,
+    SubtitleLayout,
+    SubtitleStyle,
+    ViewMode,
+)
 
 _COURSES_LOCK = threading.RLock()
 _DEFAULT_MPV_FALLBACK = Path(r"D:\Program Files\mpv-lazy\mpv.exe")
@@ -66,12 +74,24 @@ class PipelineConfig(BaseModel):
 
 
 class SubtitleConfig(BaseModel):
+    layout: SubtitleLayout = "auto"
+    dock_margin_ratio: float = Field(default=0.14, ge=0.05, le=0.35)
     style: SubtitleStyle = "box"
     bilingual_order: BilingualOrder = "zh_top"
     font_zh: str = "Microsoft YaHei UI"
     font_en: str = "Segoe UI"
     size_zh: int = 46
     size_en: int = 34
+
+
+def resolve_subtitle_display_mode(
+    subtitle_config: SubtitleConfig,
+    preferred_view: ViewMode,
+) -> SubtitleDisplayMode:
+    """Resolve initial mpv subtitle display mode from layout config, style, and view."""
+    if subtitle_config.layout == "dock" or (subtitle_config.layout == "auto" and preferred_view == "ppt"):
+        return "dock"
+    return "overlay_outline" if subtitle_config.style == "outline" else "overlay_box"
 
 
 class AppConfig(BaseModel):

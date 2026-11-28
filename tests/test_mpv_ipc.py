@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 import subprocess
 import threading
 import time
@@ -371,3 +372,178 @@ def test_real_mpv_sjtu_thumb_with_referer_http_edl(tmp_path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_real_mpv_subtitle_display_modes_visibility_and_reload(tmp_path) -> None:
+    cfg = load_config(tmp_path)
+    tools = resolve_tool_paths(cfg)
+    mpv_exe = tools.get("mpv")
+    ffmpeg_exe = tools.get("ffmpeg")
+    if not mpv_exe or not ffmpeg_exe:
+        pytest.skip("mpv or ffmpeg not available in test environment")
+
+    vid = tmp_path / "sample_modes.mp4"
+    subprocess.run(
+        [ffmpeg_exe, "-v", "error", "-f", "lavfi", "-i", "color=c=white:s=640x360:d=5", "-y", str(vid)],
+        check=True,
+    )
+    edl_path = tmp_path / "session.edl"
+    sub_ass = tmp_path / "bilingual.ass"
+    write_edl(edl_path, build_edl([EdlSegment(url=str(vid), duration_sec=5.0, title="第1节")], include_chapters=True))
+    write_ass_atomic(
+        sub_ass,
+        render_ass([BilingualCue(start_ms=0, end_ms=4000, en="First line", zh="第一行字幕")]),
+    )
+
+    hud_script = get_hud_script_path()
+    assert hud_script.is_file()
+
+    extra_args = ["--no-config", "--vo=null", "--ao=null", "--pause=yes", "--keep-open=yes"]
+    input_uosc = Path(r"D:\Program Files\mpv-lazy\portable_config\input_uosc.conf")
+    if input_uosc.is_file():
+        extra_args.append(f"--input-conf={input_uosc}")
+
+    pipe_path = rf"\\.\pipe\sjtu-mpv-modes-test-{uuid.uuid4().hex[:10]}"
+    proc = launch_mpv(
+        mpv_path=mpv_exe,
+        video_edl_path=edl_path,
+        sub_path=sub_ass,
+        pipe_path=pipe_path,
+        media_title="Subtitle Modes Test",
+        script_path=hud_script,
+        subtitle_display_mode="dock",
+        dock_margin_ratio=0.14,
+        extra_args=extra_args,
+    )
+    try:
+        ipc = MpvIpcClient(pipe_path)
+        assert ipc.wait_ready(timeout=12.0) is True
+        time.sleep(0.2)
+
+        assert ipc.get_property("video-margin-ratio-bottom") == pytest.approx(0.14, abs=0.005)
+        assert ipc.get_property("video-align-y") == pytest.approx(-1.0, abs=0.01)
+        assert ipc.get_property("user-data/sjtu-sub/display-mode") == "dock"
+        dock_overrides = ipc.get_property("sub-ass-style-overrides") or []
+        assert "BorderStyle=1" in dock_overrides
+        assert "MarginV=16" in dock_overrides
+
+        # Cycle 1: dock -> overlay_box
+        assert ipc.send_command(["script-message-to", "sjtu_sub_hud", "cycle_mode"]).get("error") == "success"
+        time.sleep(0.15)
+        assert ipc.get_property("video-margin-ratio-bottom") == pytest.approx(0.0, abs=0.005)
+        assert ipc.get_property("video-align-y") == pytest.approx(0.0, abs=0.01)
+        assert ipc.get_property("user-data/sjtu-sub/display-mode") == "overlay_box"
+        box_overrides = ipc.get_property("sub-ass-style-overrides") or []
+        assert "BorderStyle=4" in box_overrides
+        assert "MarginV=42" in box_overrides
+
+        # Cycle 2: overlay_box -> overlay_outline
+        assert ipc.send_command(["script-message-to", "sjtu_sub_hud", "cycle_mode"]).get("error") == "success"
+        time.sleep(0.15)
+        assert ipc.get_property("video-margin-ratio-bottom") == pytest.approx(0.0, abs=0.005)
+        assert ipc.get_property("video-align-y") == pytest.approx(0.0, abs=0.01)
+        assert ipc.get_property("user-data/sjtu-sub/display-mode") == "overlay_outline"
+        outline_overrides = ipc.get_property("sub-ass-style-overrides") or []
+        assert "BorderStyle=1" in outline_overrides
+        assert "MarginV=42" in outline_overrides
+
+        # Cycle 3: overlay_outline -> dock
+        assert ipc.send_command(["script-message-to", "sjtu_sub_hud", "cycle_mode"]).get("error") == "success"
+        time.sleep(0.15)
+        assert ipc.get_property("video-margin-ratio-bottom") == pytest.approx(0.14, abs=0.005)
+        assert ipc.get_property("video-align-y") == pytest.approx(-1.0, abs=0.01)
+        assert ipc.get_property("user-data/sjtu-sub/display-mode") == "dock"
+        assert "MarginV=16" in (ipc.get_property("sub-ass-style-overrides") or [])
+
+        # Toggle visibility via script-binding, then cycle_mode auto-restores sub-visibility.
+        assert ipc.get_property("sub-visibility") is True
+        assert ipc.send_command(["script-binding", "sjtu-sub-visibility"]).get("error") == "success"
+        time.sleep(0.1)
+        assert ipc.get_property("sub-visibility") is False
+        assert ipc.send_command(["script-message-to", "sjtu_sub_hud", "cycle_mode"]).get("error") == "success"
+        time.sleep(0.15)
+        assert ipc.get_property("sub-visibility") is True
+        assert ipc.get_property("user-data/sjtu-sub/display-mode") == "overlay_box"
+
+        # Hold-to-peek via keydown v -> wait >= 0.35s -> keyup v restores visibility.
+        assert ipc.send_command(["keydown", "v"]).get("error") == "success"
+        time.sleep(0.1)
+        assert ipc.get_property("sub-visibility") is False
+        time.sleep(0.35)
+        assert ipc.send_command(["keyup", "v"]).get("error") == "success"
+        time.sleep(0.1)
+        assert ipc.get_property("sub-visibility") is True
+
+        # Switch back to dock and verify sub-reload preserves active mode & overrides.
+        assert ipc.send_command(["script-message-to", "sjtu_sub_hud", "set_mode", "dock"]).get("error") == "success"
+        time.sleep(0.15)
+        write_ass_atomic(
+            sub_ass,
+            render_ass(
+                [
+                    BilingualCue(start_ms=0, end_ms=2000, en="First line", zh="第一行字幕"),
+                    BilingualCue(start_ms=2100, end_ms=4500, en="Second line", zh="第二行字幕"),
+                ]
+            ),
+        )
+        assert ipc.reload_subtitles() is True
+        time.sleep(0.15)
+        assert ipc.get_property("video-margin-ratio-bottom") == pytest.approx(0.14, abs=0.005)
+        assert ipc.get_property("video-align-y") == pytest.approx(-1.0, abs=0.01)
+        assert "MarginV=16" in (ipc.get_property("sub-ass-style-overrides") or [])
+        assert ipc.get_property("sub-visibility") is True
+
+        assert ipc.send_command(["quit"]).get("error") == "success"
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def test_real_mpv_input_uosc_native_v_toggles_visibility(tmp_path) -> None:
+    input_uosc = Path(r"D:\Program Files\mpv-lazy\portable_config\input_uosc.conf")
+    cfg = load_config(tmp_path)
+    tools = resolve_tool_paths(cfg)
+    mpv_exe = tools.get("mpv")
+    ffmpeg_exe = tools.get("ffmpeg")
+    if not mpv_exe or not ffmpeg_exe or not input_uosc.is_file():
+        pytest.skip("mpv, ffmpeg, or input_uosc.conf not available in test environment")
+
+    vid = tmp_path / "sample_native_v.mp4"
+    subprocess.run(
+        [ffmpeg_exe, "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=320x240:d=3", "-y", str(vid)],
+        check=True,
+    )
+    edl_path = tmp_path / "session.edl"
+    sub_ass = tmp_path / "bilingual.ass"
+    write_edl(edl_path, build_edl([EdlSegment(url=str(vid), duration_sec=3.0, title="第1节")], include_chapters=True))
+    write_ass_atomic(sub_ass, render_ass([BilingualCue(start_ms=0, end_ms=2500, en="Line", zh="字幕")]))
+
+    pipe_path = rf"\\.\pipe\sjtu-mpv-uosc-v-test-{uuid.uuid4().hex[:10]}"
+    proc = launch_mpv(
+        mpv_path=mpv_exe,
+        video_edl_path=edl_path,
+        sub_path=sub_ass,
+        pipe_path=pipe_path,
+        media_title="Native v Binding Test",
+        extra_args=["--no-config", "--vo=null", "--ao=null", "--pause=yes", "--keep-open=yes", f"--input-conf={input_uosc}"],
+    )
+    try:
+        ipc = MpvIpcClient(pipe_path)
+        assert ipc.wait_ready(timeout=12.0) is True
+        time.sleep(0.15)
+        assert ipc.get_property("sub-visibility") is True
+        assert ipc.send_command(["keypress", "v"]).get("error") == "success"
+        time.sleep(0.15)
+        assert ipc.get_property("sub-visibility") is False
+        assert ipc.send_command(["keypress", "v"]).get("error") == "success"
+        time.sleep(0.15)
+        assert ipc.get_property("sub-visibility") is True
+
+        assert ipc.send_command(["quit"]).get("error") == "success"
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)

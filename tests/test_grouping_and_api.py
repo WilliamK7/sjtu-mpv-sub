@@ -269,6 +269,7 @@ def test_api_courses_and_progressive_play_with_cache_hit(tmp_path, monkeypatch) 
 
     asr_calls = 0
     launch_calls: list[Path] = []
+    launch_kwargs: list[dict] = []
     ipcs: list[FakeIpcBase] = []
 
     class FakeASR:
@@ -289,6 +290,7 @@ def test_api_courses_and_progressive_play_with_cache_hit(tmp_path, monkeypatch) 
 
     def fake_launcher(**kwargs):
         launch_calls.append(kwargs["video_edl_path"])
+        launch_kwargs.append(kwargs)
         return FakeProc()
 
     def make_ipc(pipe):
@@ -359,6 +361,11 @@ def test_api_courses_and_progressive_play_with_cache_hit(tmp_path, monkeypatch) 
         assert status2["state"] == "completed"
         assert status2["cache_hit"] is True
         assert asr_calls == 2  # No extra ASR calls!
+        assert len(launch_kwargs) == 2
+        assert launch_kwargs[0]["subtitle_display_mode"] == "overlay_box"
+        assert launch_kwargs[0]["dock_margin_ratio"] == 0.14
+        assert launch_kwargs[1]["subtitle_display_mode"] == "overlay_box"
+        assert launch_kwargs[1]["dock_margin_ratio"] == 0.14
         edl_text = (tmp_path / "data" / "cache" / "tecl_888_5001" / "session.edl").read_text(encoding="utf-8")
         assert "key=refreshed" in edl_text
         meta = json.loads((tmp_path / "data" / "cache" / "tecl_888_5001" / "meta.json").read_text(encoding="utf-8"))
@@ -588,6 +595,8 @@ def test_pipeline_instant_launch_auto_seeks_and_preempts_on_manual_seek(tmp_path
     def fake_launcher(**kwargs):
         events.append("mpv_launched")
         assert kwargs.get("script_path") is not None
+        assert kwargs.get("subtitle_display_mode") == "dock"
+        assert kwargs.get("dock_margin_ratio") == 0.14
         return FakeProc()
 
     def make_ipc(pipe):

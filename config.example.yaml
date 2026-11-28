@@ -52,6 +52,10 @@ pipeline:
   referer: "https://v.sjtu.edu.cn/jy-application-resourcemanage-ui/"
 
 subtitle:
+  # "auto" (dock below PPT view, overlay on camera view), "dock" (always bottom bar), or "overlay" (always on video)
+  layout: "auto"
+  # Bottom black bar height ratio in "dock" mode (0.05 - 0.35)
+  dock_margin_ratio: 0.14
   # "box" (BorderStyle=4 unified translucent card) or "outline" (BorderStyle=1 outline + drop shadow)
   style: "box"
   # "zh_top" (Chinese above English) or "en_top" (English above Chinese)

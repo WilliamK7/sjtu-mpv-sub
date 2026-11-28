@@ -1,6 +1,148 @@
 -- sjtu_sub_hud.lua: In-player subtitle transcription progress HUD & controls for sjtu-mpv-sub.
 local mp = require("mp")
+local options = require("mp.options")
 local utils = require("mp.utils")
+
+local opts = {
+    initial_mode = "",
+    dock_margin_ratio = 0.14,
+}
+options.read_options(opts, "sjtu_sub_hud")
+
+local function clamp(val, lo, hi)
+    if val < lo then return lo end
+    if val > hi then return hi end
+    return val
+end
+
+local MODE_ORDER = { "dock", "overlay_box", "overlay_outline" }
+local MODE_CONFIGS = {
+    dock = {
+        label = "字幕模式：底部独立区",
+        use_dock_margin = true,
+        align_y = -1,
+        overrides = {
+            "BorderStyle=1",
+            "Outline=2.5",
+            "Shadow=1.8",
+            "OutlineColour=&H00000000",
+            "BackColour=&H80000000",
+            "MarginV=16",
+        },
+    },
+    overlay_box = {
+        label = "字幕模式：叠层 · 底框",
+        use_dock_margin = false,
+        align_y = 0,
+        overrides = {
+            "BorderStyle=4",
+            "Outline=1.2",
+            "Shadow=8",
+            "OutlineColour=&H33000000",
+            "BackColour=&H66000000",
+            "MarginV=42",
+        },
+    },
+    overlay_outline = {
+        label = "字幕模式：叠层 · 描边",
+        use_dock_margin = false,
+        align_y = 0,
+        overrides = {
+            "BorderStyle=1",
+            "Outline=2.5",
+            "Shadow=1.8",
+            "OutlineColour=&H00000000",
+            "BackColour=&H80000000",
+            "MarginV=42",
+        },
+    },
+}
+
+local current_mode = "overlay_box"
+local v_peek_down_at = nil
+local v_hid_on_down = false
+local PEEK_THRESHOLD_SEC = 0.35
+
+local function apply_display_mode(mode, show_osd)
+    local cfg = MODE_CONFIGS[mode]
+    if not cfg then
+        return
+    end
+    current_mode = mode
+    local margin = cfg.use_dock_margin and clamp(tonumber(opts.dock_margin_ratio) or 0.14, 0.05, 0.35) or 0
+    mp.set_property_number("video-margin-ratio-bottom", margin)
+    mp.set_property_number("video-align-y", cfg.align_y)
+    if cfg.use_dock_margin then
+        mp.set_property_bool("sub-use-margins", true)
+        mp.set_property_bool("sub-ass-force-margins", true)
+    end
+    mp.set_property_native("sub-ass-style-overrides", cfg.overrides)
+    mp.set_property("user-data/sjtu-sub/display-mode", mode)
+    if show_osd then
+        v_peek_down_at = nil
+        v_hid_on_down = false
+        if not mp.get_property_bool("sub-visibility", true) then
+            mp.set_property_bool("sub-visibility", true)
+        end
+        mp.osd_message(cfg.label, 1800)
+    end
+end
+
+local function cycle_display_mode()
+    local next_idx = 1
+    for i, name in ipairs(MODE_ORDER) do
+        if name == current_mode then
+            next_idx = (i % #MODE_ORDER) + 1
+            break
+        end
+    end
+    apply_display_mode(MODE_ORDER[next_idx], true)
+end
+
+local function on_v_key(ev)
+    local kind = ev and ev.event or "press"
+    if kind == "repeat" then
+        return
+    end
+    if kind == "press" then
+        local cur = mp.get_property_bool("sub-visibility", true)
+        local nxt = not cur
+        mp.set_property_bool("sub-visibility", nxt)
+        v_peek_down_at = nil
+        v_hid_on_down = false
+        mp.osd_message(nxt and "字幕：显示" or "字幕：隐藏", 1200)
+        return
+    end
+    if kind == "down" then
+        local cur = mp.get_property_bool("sub-visibility", true)
+        if cur then
+            mp.set_property_bool("sub-visibility", false)
+            v_peek_down_at = mp.get_time()
+            v_hid_on_down = true
+        else
+            mp.set_property_bool("sub-visibility", true)
+            v_peek_down_at = nil
+            v_hid_on_down = false
+            mp.osd_message("字幕：显示", 1200)
+        end
+        return
+    end
+    if kind == "up" then
+        if v_hid_on_down and v_peek_down_at ~= nil then
+            if (mp.get_time() - v_peek_down_at) >= PEEK_THRESHOLD_SEC then
+                mp.set_property_bool("sub-visibility", true)
+            else
+                mp.osd_message("字幕：隐藏", 1200)
+            end
+        end
+        v_peek_down_at = nil
+        v_hid_on_down = false
+    end
+end
+
+if MODE_CONFIGS[opts.initial_mode] then
+    apply_display_mode(opts.initial_mode, false)
+end
 
 local overlay = mp.create_osd_overlay("ass-events")
 overlay.res_x = 1920
@@ -70,12 +212,6 @@ local function draw_rect(x1, y1, x2, y2)
     return string.format("m %d %d l %d %d %d %d %d %d", x1, y1, x2, y1, x2, y2, x1, y2)
 end
 
-local function clamp(val, lo, hi)
-    if val < lo then return lo end
-    if val > hi then return hi end
-    return val
-end
-
 local function render()
     if not should_show() then
         overlay:remove()
@@ -120,9 +256,9 @@ local function render()
     end
 
     local text_color = is_uncovered_active and "&H73D8FF&" or "&HFFFFFF&"
-    local hint_text = "Alt+s 显隐 · Alt+x 停止后台转录"
+    local hint_text = "v 显隐 · Alt+v 切样式 · Alt+s 面板 · Alt+x 停转录"
     if state.phase == "completed" or state.phase == "canceled" then
-        hint_text = "Alt+s 隐藏面板"
+        hint_text = "v 显隐 · Alt+v 切样式 · Alt+s 隐藏面板"
     end
 
     local lines = {}
@@ -258,4 +394,11 @@ mp.add_key_binding("Alt+x", "sjtu-sub-stop-bg", function()
     end
     mp.set_property_native("user-data/sjtu-sub/cancel", true)
     mp.osd_message("⏹ 正在停止后台字幕转录（已保留当前进度）...", 2500)
+end)
+
+mp.add_key_binding("Alt+v", "sjtu-sub-cycle-mode", cycle_display_mode)
+mp.add_forced_key_binding("v", "sjtu-sub-visibility", on_v_key, { complex = true })
+mp.register_script_message("cycle_mode", cycle_display_mode)
+mp.register_script_message("set_mode", function(mode)
+    apply_display_mode(mode, false)
 end)

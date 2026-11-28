@@ -11,6 +11,8 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from sjtu_mpv_sub.models import SubtitleDisplayMode
+
 logger = logging.getLogger(__name__)
 
 
@@ -181,6 +183,8 @@ def launch_mpv(
     audio_edl_path: Path | None = None,
     script_path: Path | None = None,
     thumb_script_path: Path | None = None,
+    subtitle_display_mode: SubtitleDisplayMode | None = None,
+    dock_margin_ratio: float = 0.14,
     extra_args: list[str] | None = None,
 ) -> subprocess.Popen[bytes]:
     """Launch mpv with EDL timeline, UTF-8 ASS subtitles, and IPC server enabled."""
@@ -188,6 +192,8 @@ def launch_mpv(
         mpv_path,
         "--autocreate-playlist=no",
         "--sub-codepage=utf8",
+        "--sub-use-margins=yes",
+        "--sub-ass-force-margins=yes",
         f"--sub-file={sub_path}",
         f"--force-media-title={media_title}",
         f"--input-ipc-server={pipe_path}",
@@ -198,6 +204,9 @@ def launch_mpv(
         cmd.append(f"--audio-file={audio_edl_path}")
     if script_path is not None and script_path.is_file():
         cmd.append(f"--script={script_path}")
+        cmd.append(f"--script-opts-append=sjtu_sub_hud-dock_margin_ratio={dock_margin_ratio:.3f}")
+        if subtitle_display_mode is not None:
+            cmd.append(f"--script-opts-append=sjtu_sub_hud-initial_mode={subtitle_display_mode}")
     if thumb_script_path is not None and thumb_script_path.is_file():
         cmd.append(f"--script={thumb_script_path}")
         cmd.append("--script-opts-append=thumb_engine-load=no")
