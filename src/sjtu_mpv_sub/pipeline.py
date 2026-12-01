@@ -55,7 +55,7 @@ from sjtu_mpv_sub.mpv_controller import (
     write_edl,
 )
 from sjtu_mpv_sub.subtitle import render_ass, write_ass_atomic
-from sjtu_mpv_sub.translator import LLMTranslator, collect_ppt_window
+from sjtu_mpv_sub.translator import LLMTranslator, collect_ppt_ocr_text, collect_ppt_window
 
 logger = logging.getLogger(__name__)
 
@@ -812,8 +812,13 @@ class LecturePipeline:
                         task.start_sec,
                         task.start_sec + task.duration_sec,
                     )
+                    asr_ppt_ocr = collect_ppt_ocr_text(
+                        task.ppt_slices,
+                        task.start_sec,
+                        task.start_sec + task.duration_sec,
+                    )
                     hotwords = build_instant_vocabulary(course_pref.glossary, ppt_keywords)
-                    asr_context = build_asr_context_messages(req.course_name, ppt_ctx)
+                    asr_context = build_asr_context_messages(req.course_name, asr_ppt_ocr)
                     sentences = await asr_provider.transcribe_chunk(
                         audio_path,
                         self.config.dashscope.asr_language_hints,

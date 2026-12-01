@@ -19,6 +19,14 @@ logger = logging.getLogger(__name__)
 
 _TERM_SPLIT_RE = re.compile(r"\s*[=：:]\s*")
 _SILENT_ASR_ERROR_CODES = frozenset({"ASR_RESPONSE_HAVE_NO_WORDS"})
+_MEANINGFUL_CONTEXT_RE = re.compile(r"[A-Za-z\u4e00-\u9fff]")
+_PPT_OCR_MARKER_RE = re.compile(r"\bPPT\s*OCR\s*[:：]", re.IGNORECASE)
+_PPT_KEYWORDS_LABEL_RE = re.compile(r"\bPPT\s*Keywords\s*[:：]\s*", re.IGNORECASE)
+_CONTEXT_PREFIX_RE = re.compile(
+    r"(?:^|(?<=[.!?。！？;；]))\s*(?:(?:Course|Slides|PPT\s*Keywords|PPT\s*OCR)\s*[:：]\s*)+",
+    re.IGNORECASE | re.MULTILINE,
+)
+_SLIDE_TIMESTAMP_RE = re.compile(r"\[\s*\d+\s*s\s*\]", re.IGNORECASE)
 
 
 def _is_no_words_error(output: dict[str, Any]) -> bool:
@@ -96,27 +104,58 @@ def build_instant_vocabulary(
     return vocab
 
 
+def _sanitize_asr_context_text(raw: str) -> str:
+    """Strip LLM-oriented PPT metadata labels and timestamp tags from ASR context."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+
+    ocr_marker = _PPT_OCR_MARKER_RE.search(text)
+    if ocr_marker:
+        text = text[ocr_marker.end() :]
+
+    text = _SLIDE_TIMESTAMP_RE.sub(" ", text)
+    text = _CONTEXT_PREFIX_RE.sub(" ", text)
+    text = _PPT_KEYWORDS_LABEL_RE.sub(" ", text)
+    return " ".join(text.split())
+
+
+def truncate_context_text(text: str, max_chars: int) -> str:
+    """Truncate text to max_chars without splitting an ASCII word when possible."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if (
+        text[max_chars - 1].isascii()
+        and text[max_chars - 1].isalnum()
+        and text[max_chars].isascii()
+        and text[max_chars].isalnum()
+    ):
+        cut = text.rfind(" ", max(0, max_chars - 40), max_chars)
+        if cut > 0:
+            return text[:cut].rstrip()
+    return text[:max_chars].rstrip()
+
+
 def build_asr_context_messages(
     course_name: str,
     ppt_ocr_snippet: str,
     max_chars: int = 400,
 ) -> list[dict[str, Any]]:
     """Build official input.context message list within Bailian's 400-char per-turn limit."""
-    course_clean = " ".join(course_name.split())
-    ocr_clean = " ".join(ppt_ocr_snippet.split())
+    ocr_clean = _sanitize_asr_context_text(ppt_ocr_snippet)
+    course_clean = _sanitize_asr_context_text(course_name)
 
-    if course_clean and ocr_clean:
-        text = f"Course: {course_clean}. Slides: {ocr_clean}"
-    elif course_clean:
-        text = f"Course: {course_clean}"
-    elif ocr_clean:
+    if _MEANINGFUL_CONTEXT_RE.search(ocr_clean):
         text = ocr_clean
+    elif _MEANINGFUL_CONTEXT_RE.search(course_clean):
+        text = course_clean
     else:
         return []
 
-    if len(text) > max_chars:
-        text = text[:max_chars].rstrip()
-    if not text:
+    text = truncate_context_text(text, max_chars)
+    if not text or not _MEANINGFUL_CONTEXT_RE.search(text):
         return []
 
     return [

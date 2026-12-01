@@ -10,6 +10,7 @@ from sjtu_mpv_sub.models import AsrSentence, PptSlice
 from sjtu_mpv_sub.translator import (
     LLMTranslator,
     build_ppt_context,
+    collect_ppt_ocr_text,
     is_chinese_spoken,
     parse_llm_items,
     sanitize_subtitle_text,
@@ -29,6 +30,27 @@ def test_build_ppt_context_includes_active_and_window_slices() -> None:
     assert "Orthogonal diagonalization" in ctx
     assert "Intro slide" not in ctx
     assert "Unrelated future chapter" not in ctx
+
+
+def test_collect_ppt_ocr_text_deduplicates_strips_labels_and_truncates() -> None:
+    slices = [
+        PptSlice(seek_sec=10.0, ocr_text="Intro slide", keywords=["Intro"]),
+        PptSlice(seek_sec=150.0, ocr_text="Eigenvalue   decomposition  Ax = lambda x", keywords=["Eigenvalue"]),
+        PptSlice(seek_sec=210.0, ocr_text="Eigenvalue decomposition Ax = lambda x", keywords=["Duplicate"]),
+        PptSlice(seek_sec=240.0, ocr_text="Orthogonal diagonalization", keywords=["Orthogonal"]),
+        PptSlice(seek_sec=900.0, ocr_text="Unrelated future chapter", keywords=["Future"]),
+    ]
+    ocr = collect_ppt_ocr_text(slices, chunk_start_sec=180.0, chunk_end_sec=420.0)
+    assert ocr == "Eigenvalue decomposition Ax = lambda x Orthogonal diagonalization"
+    assert "PPT Keywords" not in ocr
+    assert "PPT OCR" not in ocr
+    assert "[150s]" not in ocr
+    assert "Intro slide" not in ocr
+    assert "Unrelated future chapter" not in ocr
+
+    bounded = collect_ppt_ocr_text(slices, chunk_start_sec=180.0, chunk_end_sec=420.0, max_chars=42)
+    assert len(bounded) <= 42
+    assert bounded == "Eigenvalue decomposition Ax = lambda x"
 
 
 def test_parse_llm_items_strips_fences_and_repairs_latex_escapes() -> None:

@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 from openai import AsyncOpenAI
 
+from sjtu_mpv_sub.asr import truncate_context_text
 from sjtu_mpv_sub.models import AsrSentence, BilingualCue, PptSlice
 
 logger = logging.getLogger(__name__)
@@ -377,15 +378,14 @@ def sanitize_subtitle_text(text: str, *, is_zh: bool = False) -> str:
     return " ".join(s.split())
 
 
-def collect_ppt_window(
+def _select_ppt_window_slices(
     ppt_slices: list[PptSlice],
     chunk_start_sec: float,
     chunk_end_sec: float,
-    max_chars: int = 1500,
-) -> tuple[list[str], str]:
-    """Collect active/in-window PPT keywords and formatted OCR context for a chunk."""
+) -> list[PptSlice]:
+    """Select the active slide before chunk_start_sec and any slices through chunk_end_sec + 20s."""
     if not ppt_slices:
-        return [], ""
+        return []
 
     ordered = sorted(ppt_slices, key=lambda s: s.seek_sec)
     active_before: PptSlice | None = None
@@ -401,7 +401,42 @@ def collect_ppt_window(
     if active_before is not None:
         selected.append(active_before)
     selected.extend(window_slices)
+    return selected
 
+
+def collect_ppt_ocr_text(
+    ppt_slices: list[PptSlice],
+    chunk_start_sec: float,
+    chunk_end_sec: float,
+    max_chars: int = 400,
+) -> str:
+    """Collect deduplicated plain slide OCR text for ASR context without metadata labels."""
+    selected = _select_ppt_window_slices(ppt_slices, chunk_start_sec, chunk_end_sec)
+    if not selected or max_chars <= 0:
+        return ""
+
+    seen_ocr: set[str] = set()
+    ocr_blocks: list[str] = []
+    for sl in selected:
+        ocr = " ".join(sl.ocr_text.split())
+        if ocr and ocr not in seen_ocr:
+            seen_ocr.add(ocr)
+            ocr_blocks.append(ocr)
+
+    combined = " ".join(ocr_blocks)
+    if not combined:
+        return ""
+    return truncate_context_text(combined, max_chars)
+
+
+def collect_ppt_window(
+    ppt_slices: list[PptSlice],
+    chunk_start_sec: float,
+    chunk_end_sec: float,
+    max_chars: int = 1500,
+) -> tuple[list[str], str]:
+    """Collect active/in-window PPT keywords and formatted OCR context for a chunk."""
+    selected = _select_ppt_window_slices(ppt_slices, chunk_start_sec, chunk_end_sec)
     if not selected:
         return [], ""
 

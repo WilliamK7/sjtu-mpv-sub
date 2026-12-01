@@ -1002,3 +1002,86 @@ def test_api_cancel_job_endpoint(tmp_path, monkeypatch) -> None:
             time.sleep(0.05)
         assert client.get("/health").json()["active_jobs"] == 0
         assert client.get(f"/api/jobs/{job['job_id']}").json()["state"] == "canceled"
+
+
+def test_pipeline_sends_plain_ppt_ocr_to_asr_and_structured_context_to_translator(tmp_path, monkeypatch) -> None:
+    cfg = _write_test_config(tmp_path, max_concurrency=1, urgent_burst_concurrency=0)
+    _patch_fake_pipeline_media(monkeypatch, duration_sec=90.0)
+
+    captured_asr: list[dict] = []
+    captured_translator: list[dict] = []
+
+    class CapturingASR:
+        async def transcribe_chunk(self, audio_path, language_hints, **kwargs):
+            captured_asr.append({"language_hints": language_hints, **kwargs})
+            return [AsrSentence(start_ms=500, end_ms=2500, text="Now we compute the eigenvalues.")]
+
+        async def close(self):
+            return None
+
+    class CapturingTranslator:
+        async def refine_and_translate(self, sentences, **kwargs):
+            captured_translator.append(kwargs)
+            return [
+                BilingualCue(start_ms=s.start_ms, end_ms=s.end_ms, en=s.text, zh="现在我们来计算特征值。")
+                for s in sentences
+            ]
+
+        async def close(self):
+            return None
+
+    def build_test_pipeline(config: AppConfig, root: Path, on_mpv_started):
+        return LecturePipeline(
+            config=config,
+            root_dir=root,
+            asr_factory=lambda _c: CapturingASR(),
+            translator_factory=lambda _c: CapturingTranslator(),
+            mpv_launcher=lambda **_kwargs: FakeProc(),
+            ipc_factory=FakeIpcBase,
+            on_mpv_started=on_mpv_started,
+            start_detector=_zero_start_detector,
+        )
+
+    app = create_app(root_dir=tmp_path, config=cfg, pipeline_factory=build_test_pipeline, ephemeral=False)
+    with TestClient(app) as client:
+        payload = {
+            "tecl_id": 896,
+            "course_name": "线性代数和微分方程A",
+            "segments": [
+                {
+                    "course_id": 5009,
+                    "title": "第1节",
+                    "begin_time": "2026-11-26 16:00:00",
+                    "streams": [{"view_num": 5, "url": "https://live.sjtu.edu.cn/5009.mp4?key=first"}],
+                    "ppt_slices": [
+                        {
+                            "seek_sec": 10.0,
+                            "ocr_text": "Eigenvalue decomposition Ax = lambda x",
+                            "keywords": ["Eigenvalue", "Matrix"],
+                        }
+                    ],
+                }
+            ],
+        }
+        job = client.post("/api/play", json=payload).json()
+        for _ in range(40):
+            status = client.get(f"/api/jobs/{job['job_id']}").json()
+            if status["state"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+
+        assert status["state"] == "completed"
+        assert len(captured_asr) == 1
+        assert captured_asr[0]["hotwords"] == {"Eigenvalue": 4, "Matrix": 4}
+        assert captured_asr[0]["context_messages"] == [
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Eigenvalue decomposition Ax = lambda x"}],
+            }
+        ]
+
+        assert len(captured_translator) == 1
+        assert captured_translator[0]["course_name"] == "线性代数和微分方程A"
+        ppt_ctx = captured_translator[0]["ppt_context"]
+        assert "PPT Keywords: Eigenvalue, Matrix" in ppt_ctx
+        assert "PPT OCR:\n[10s] Eigenvalue decomposition Ax = lambda x" in ppt_ctx

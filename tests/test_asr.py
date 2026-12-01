@@ -41,12 +41,53 @@ def test_build_instant_vocabulary_enforces_official_rules() -> None:
 
 def test_build_asr_context_messages_truncates_to_400() -> None:
     assert build_asr_context_messages("", "") == []
-    msgs = build_asr_context_messages("Linear Algebra", "A " * 300)
+    assert build_asr_context_messages("123", "---") == []
+
+    # When OCR text exists, emit pure OCR only (no Course:/Slides: labels or course title)
+    # and keep truncation at ASCII word boundaries within 400 chars.
+    msgs = build_asr_context_messages("Linear Algebra", "Eigenvalue " * 50)
     assert len(msgs) == 1
     assert msgs[0]["role"] == "user"
     text = msgs[0]["content"][0]["text"]
     assert len(text) <= 400
-    assert text.startswith("Course: Linear Algebra. Slides:")
+    assert text.startswith("Eigenvalue ")
+    assert text.endswith("Eigenvalue")
+    assert "Course:" not in text
+    assert "Slides:" not in text
+    assert "Linear Algebra" not in text
+
+    # Empty or digits/punctuation-only OCR falls back to bare course_name without Course: label.
+    assert build_asr_context_messages("线性代数和微分方程A", "") == [
+        {"role": "user", "content": [{"type": "input_text", "text": "线性代数和微分方程A"}]}
+    ]
+    assert build_asr_context_messages("线性代数和微分方程A", "12") == [
+        {"role": "user", "content": [{"type": "input_text", "text": "线性代数和微分方程A"}]}
+    ]
+
+    # Defensively strips LLM-style PPT labels/timestamps and metadata prefixes,
+    # while preserving natural mid-sentence occurrences like "In this course: ...".
+    formatted_ocr = (
+        "PPT Keywords: Eigenvalue, Matrix\n"
+        "PPT OCR:\n"
+        "[150s] Slides: Eigenvalue decomposition. In this course: eigenvalues matter."
+    )
+    sanitized_msgs = build_asr_context_messages("Course: Linear Algebra", formatted_ocr)
+    assert sanitized_msgs == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": "Eigenvalue decomposition. In this course: eigenvalues matter.",
+                }
+            ],
+        }
+    ]
+
+    course_prefixed = build_asr_context_messages("Course: 线性代数", "Course: 线性代数. Slides: PPT Keywords:")
+    assert course_prefixed == [
+        {"role": "user", "content": [{"type": "input_text", "text": "线性代数."}]}
+    ]
 
 
 @pytest.mark.asyncio
@@ -94,6 +135,7 @@ async def test_qwen_audio_filetrans_full_4_step_flow(tmp_path) -> None:
             assert body["model"] == "qwen-audio-3.1-asr-flash-filetrans"
             assert body["input"]["file_urls"][0].startswith("oss://dashscope-instant/u1/2026-11-23/d1/")
             assert body["input"]["context"][0]["role"] == "user"
+            assert body["input"]["context"][0]["content"][0]["text"] == "Attention is all you need"
             assert body["parameters"]["channel_id"] == [0]
             assert body["parameters"]["vocabulary"] == {"Transformer": 4}
             assert body["parameters"]["language_hints"] == ["en", "zh"]
