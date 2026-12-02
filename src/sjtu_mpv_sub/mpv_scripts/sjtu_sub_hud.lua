@@ -84,7 +84,7 @@ local function apply_display_mode(mode, show_osd)
         if not mp.get_property_bool("sub-visibility", true) then
             mp.set_property_bool("sub-visibility", true)
         end
-        mp.osd_message(cfg.label, 1800)
+        mp.osd_message(cfg.label, 1.8)
     end
 end
 
@@ -110,7 +110,7 @@ local function on_v_key(ev)
         mp.set_property_bool("sub-visibility", nxt)
         v_peek_down_at = nil
         v_hid_on_down = false
-        mp.osd_message(nxt and "字幕：显示" or "字幕：隐藏", 1200)
+        mp.osd_message(nxt and "字幕：显示" or "字幕：隐藏", 1.2)
         return
     end
     if kind == "down" then
@@ -123,7 +123,7 @@ local function on_v_key(ev)
             mp.set_property_bool("sub-visibility", true)
             v_peek_down_at = nil
             v_hid_on_down = false
-            mp.osd_message("字幕：显示", 1200)
+            mp.osd_message("字幕：显示", 1.2)
         end
         return
     end
@@ -132,7 +132,7 @@ local function on_v_key(ev)
             if (mp.get_time() - v_peek_down_at) >= PEEK_THRESHOLD_SEC then
                 mp.set_property_bool("sub-visibility", true)
             else
-                mp.osd_message("字幕：隐藏", 1200)
+                mp.osd_message("字幕：隐藏", 1.2)
             end
         end
         v_peek_down_at = nil
@@ -378,22 +378,22 @@ end)
 
 mp.add_key_binding("Alt+s", "sjtu-sub-toggle-hud", function()
     if state.phase == "idle" then
-        mp.osd_message("暂无字幕转录任务状态", 1800)
+        mp.osd_message("暂无字幕转录任务状态", 1.8)
         return
     end
     local cur = should_show()
     user_override = not cur
     render()
-    mp.osd_message(user_override and "已显示字幕进度面板" or "已隐藏字幕进度面板", 1500)
+    mp.osd_message(user_override and "已显示字幕进度面板" or "已隐藏字幕进度面板", 1.5)
 end)
 
 mp.add_key_binding("Alt+x", "sjtu-sub-stop-bg", function()
     if state.phase == "completed" or state.phase == "canceled" or state.phase == "idle" then
-        mp.osd_message("当前没有运行中的后台转录任务", 1800)
+        mp.osd_message("当前没有运行中的后台转录任务", 1.8)
         return
     end
     mp.set_property_native("user-data/sjtu-sub/cancel", true)
-    mp.osd_message("⏹ 正在停止后台字幕转录（已保留当前进度）...", 2500)
+    mp.osd_message("⏹ 正在停止后台字幕转录（已保留当前进度）...", 2.5)
 end)
 
 mp.add_key_binding("Alt+v", "sjtu-sub-cycle-mode", cycle_display_mode)

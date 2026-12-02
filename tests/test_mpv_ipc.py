@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import re
 import subprocess
 import threading
 import time
@@ -547,3 +548,14 @@ def test_real_mpv_input_uosc_native_v_toggles_visibility(tmp_path) -> None:
         if proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+def test_hud_script_osd_message_durations_are_seconds() -> None:
+    """mp.osd_message takes seconds, not milliseconds."""
+    hud_text = get_hud_script_path().read_text(encoding="utf-8")
+    total_calls = len(re.findall(r"\bmp\.osd_message\s*\(", hud_text))
+    matches = re.findall(r"\bmp\.osd_message\s*\([^\n]+,\s*([0-9]+(?:\.[0-9]+)?)\s*\)", hud_text)
+    assert total_calls == 8
+    assert len(matches) == total_calls
+    durations = [float(val) for val in matches]
+    assert all(0.0 < dur <= 10.0 for dur in durations)
