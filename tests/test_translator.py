@@ -293,3 +293,208 @@ async def test_llm_translator_chinese_spoken_emits_zh_only_and_strips_accidental
     assert cues[1].zh == "这个矩阵的 eigenvalue 是多少？"
     assert cues[2].en == "Now notice the determinant is zero."
     assert cues[2].zh == "现在注意行列式为零。"
+
+
+def test_validate_translated_batch_exempts_standalone_function_words_from_punctuation_stub() -> None:
+    assert (
+        validate_translated_batch(
+            [AsrSentence(start_ms=0, end_ms=1000, text="That.")],
+            {0: ("that", "……")},
+        )
+        == []
+    )
+    assert any(
+        "empty@0" in r
+        for r in validate_translated_batch(
+            [AsrSentence(start_ms=0, end_ms=1000, text="That.")],
+            {0: ("that", "   ")},
+        )
+    )
+    assert any(
+        "punctuation_stub@0" in r
+        for r in validate_translated_batch(
+            [AsrSentence(start_ms=0, end_ms=1000, text="Roots.")],
+            {0: ("Roots.", "……")},
+        )
+    )
+
+
+def test_validate_translated_batch_catches_zh_hallucination_and_adjacent_dup() -> None:
+    hallucinated = validate_translated_batch(
+        [
+            AsrSentence(start_ms=0, end_ms=1000, text="That."),
+            AsrSentence(
+                start_ms=1200,
+                end_ms=5000,
+                text="We've got some region on this side that has some permeability and permittivity.",
+            ),
+        ],
+        {
+            0: ("that", "这一侧的区域具有某种磁导率和介电常数，而另一侧则具有不同的介电常数和磁导率。"),
+            1: (
+                "We've got some region on this side that has some permeability and permittivity.",
+                "我们这边有一个区域，具有一定的磁导率和介电常数。",
+            ),
+        },
+    )
+    assert any("zh_hallucination@0" in r for r in hallucinated)
+
+    adjacent_dup = validate_translated_batch(
+        [
+            AsrSentence(start_ms=0, end_ms=1000, text="That."),
+            AsrSentence(
+                start_ms=1200,
+                end_ms=5000,
+                text="We consider the boundary conditions for Maxwell's equations.",
+            ),
+        ],
+        {
+            0: ("that", "我们考虑麦克斯韦边界条件"),
+            1: (
+                "We consider the boundary conditions for Maxwell's equations.",
+                "我们考虑麦克斯韦方程组的边界条件。",
+            ),
+        },
+    )
+    assert any("zh_adjacent_dup@0" in r for r in adjacent_dup)
+
+    legit_short = validate_translated_batch(
+        [
+            AsrSentence(start_ms=0, end_ms=1500, text="So B1 parallel plus B1 perp."),
+            AsrSentence(start_ms=1500, end_ms=2500, text="Roots."),
+            AsrSentence(start_ms=2500, end_ms=3500, text="Clockwise."),
+        ],
+        {
+            0: ("So B1 parallel plus B1 perp.", "所以是 B1 平行分量加上 B1 垂直分量。"),
+            1: ("Roots.", "（指特征方程的）根。"),
+            2: ("Clockwise.", "顺时针方向。"),
+        },
+    )
+    assert legit_short == []
+
+
+def test_validate_translated_batch_catches_traditional_and_rare_non_gb2312_cjk() -> None:
+    for bad_zh in ("好的，这只是波的標準形式。", "這之後会发生变化。", "那么，如果我想找到电场节点的位罝，我应该让什么等于零？"):
+        reasons = validate_translated_batch(
+            [AsrSentence(start_ms=0, end_ms=3000, text="Okay, so this is just standard form for the wave.")],
+            {0: ("Okay, so this is just standard form for the wave.", bad_zh)},
+        )
+        assert any("non_simplified_cjk@0" in r for r in reasons), f"missed {bad_zh}: {reasons}"
+
+    # Legitimate modern Simplified chars outside GB2312 and source-inherited chars must pass.
+    assert (
+        validate_translated_batch(
+            [
+                AsrSentence(start_ms=0, end_ms=2000, text="OK, let's check this."),
+                AsrSentence(start_ms=2000, end_ms=4000, text="对了啰，王喆同学看这里欸。"),
+                AsrSentence(start_ms=4000, end_ms=6000, text="這裡的罝字是原话自带的"),
+            ],
+            {
+                0: ("OK, let's check this.", "好的啰，王喆同学看这里欸。"),
+                1: ("", "对了啰，王喆同学看这里欸。"),
+                2: ("", "這裡的罝字是原话自带的。"),
+            },
+        )
+        == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_llm_translator_retries_on_non_simplified_cjk_and_zh_hallucination() -> None:
+    import json
+
+    calls: list[dict] = []
+
+    class RetryCompletions:
+        async def create(self, **kwargs):
+            calls.append(kwargs)
+            payload = json.loads(kwargs["messages"][1]["content"])
+            if len(calls) == 1:
+                assert "validation_retry_instruction" not in payload
+                content = json.dumps(
+                    {
+                        "items": [
+                            {"i": 0, "en": "that", "zh": "这一侧的区域具有某种磁导率和介电常数，而另一侧则具有不同的介电常数和磁导率。"},
+                            {"i": 1, "en": "Okay, so this is just standard form for the wave.", "zh": "好的，这只是波的標準形式。"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                assert "validation_retry_instruction" in payload
+                content = json.dumps(
+                    {
+                        "items": [
+                            {"i": 0, "en": "that", "zh": "即……"},
+                            {"i": 1, "en": "Okay, so this is just standard form for the wave.", "zh": "好的，这只是波的标准形式。"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    translator = LLMTranslator(
+        api_key="test",
+        base_url="http://localhost",
+        client=SimpleNamespace(chat=SimpleNamespace(completions=RetryCompletions())),
+    )
+    sentences = [
+        AsrSentence(start_ms=0, end_ms=1000, text="That."),
+        AsrSentence(start_ms=1500, end_ms=4500, text="Okay, so this is just standard form for the wave."),
+    ]
+    cues = await translator.refine_and_translate(sentences, batch_size=12)
+    assert len(calls) == 2
+    assert calls[0]["temperature"] == 0.1
+    assert calls[1]["temperature"] == 0.2
+    assert cues[0].zh == "即……"
+    assert cues[1].zh == "好的，这只是波的标准形式。"
+
+
+@pytest.mark.asyncio
+async def test_llm_translator_single_item_fallback_drops_zh_hallucination_but_preserves_rare_chars() -> None:
+    import json
+
+    class PersistentHallucinationCompletions:
+        async def create(self, **_kwargs):
+            content = json.dumps(
+                {
+                    "items": [
+                        {
+                            "i": 0,
+                            "en": "that",
+                            "zh": "这一侧的区域具有某种磁导率和介电常数，而另一侧则具有不同的介电常数和磁导率。",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    translator = LLMTranslator(
+        api_key="test",
+        base_url="http://localhost",
+        client=SimpleNamespace(chat=SimpleNamespace(completions=PersistentHallucinationCompletions())),
+    )
+    cues = await translator.refine_and_translate([AsrSentence(start_ms=0, end_ms=1000, text="That.")], ppt_context="", batch_size=1)
+    assert cues[0].en == "That."
+    assert cues[0].zh == "That."
+
+    class RareNameCompletions:
+        async def create(self, **_kwargs):
+            content = json.dumps(
+                {"items": [{"i": 0, "en": "Professor Tao proposed this.", "zh": "陶哲軒教授提出了这一点。"}]},
+                ensure_ascii=False,
+            )
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    rare_translator = LLMTranslator(
+        api_key="test",
+        base_url="http://localhost",
+        client=SimpleNamespace(chat=SimpleNamespace(completions=RareNameCompletions())),
+    )
+    rare_cues = await rare_translator.refine_and_translate(
+        [AsrSentence(start_ms=0, end_ms=2000, text="Professor Tao proposed this.")],
+        ppt_context="",
+        batch_size=1,
+    )
+    assert rare_cues[0].zh == "陶哲軒教授提出了这一点。"

@@ -23,10 +23,17 @@ _WORD_CHAR_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
 _EN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+_CONTENT_TOKEN_RE = re.compile(r"[A-Za-z0-9α-ωΑ-Ω]+")
+
+_STANDALONE_FUNCTION_WORDS = frozenset(
+    {"that", "the", "a", "an", "to", "of", "for", "with", "as", "by", "in", "on", "at"}
+)
+_SIMPLIFIED_OUTSIDE_GB2312 = frozenset("啰欸喆镕囧焗祎旻晞璟玥咗唻垚犇羴骉鿏鿔鿭鿬鿫")
+_EXPLICIT_TRADITIONAL_CHARS = frozenset("後")
 
 _META_COT_RE = re.compile(
     r"(?:（|\()\s*(?:注|Note|译者注)\s*[:：]"
-    r"|PPT\s*OCR|OCR\s*显示|结合上下文|讲师说的是|此处可能为口误|无意义填充词"
+    r"|PPT\s*OCR|OCR\s*显示|结合上下文|讲师说的是|此处(?:可能)?为口误|此处语音不清|疑似口误|保留原意|无意义填充词"
     r"|等等[，,]\s*(?:PPT|这里|这看起来)",
     re.IGNORECASE,
 )
@@ -550,6 +557,82 @@ def _check_en_alignment(src_text: str, en_text: str) -> str | None:
     return None
 
 
+def _is_standalone_function_word(text: str) -> bool:
+    """Return True for isolated English function-word fragments like 'That.' or 'The.'."""
+    tokens = _CONTENT_TOKEN_RE.findall(text)
+    return len(tokens) == 1 and tokens[0].lower() in _STANDALONE_FUNCTION_WORDS
+
+
+def _find_non_simplified_cjk(text: str, *, allowed_chars: set[str] | None = None) -> list[str]:
+    """Detect Traditional Chinese or rare non-GB2312 CJK glyphs not present in source speech."""
+    bad: list[str] = []
+    seen: set[str] = set()
+    for ch in _CJK_CHAR_RE.findall(text):
+        if ch in seen or (allowed_chars and ch in allowed_chars):
+            continue
+        seen.add(ch)
+        if ch in _EXPLICIT_TRADITIONAL_CHARS:
+            bad.append(ch)
+            continue
+        if ch in _SIMPLIFIED_OUTSIDE_GB2312:
+            continue
+        try:
+            ch.encode("gb2312")
+        except UnicodeEncodeError:
+            bad.append(ch)
+    return bad
+
+
+def _check_zh_hallucination(src_text: str, en_text: str, zh_text: str) -> str | None:
+    """Detect wildly inflated Chinese output on short English-spoken utterances."""
+    if _CJK_CHAR_RE.search(src_text):
+        return None
+    max_toks = max(len(_CONTENT_TOKEN_RE.findall(src_text)), len(_CONTENT_TOKEN_RE.findall(en_text)))
+    zh_cjk = len(_CJK_CHAR_RE.findall(zh_text))
+    if 1 <= max_toks <= 4 and zh_cjk >= max(14, max_toks * 4 + 8):
+        return "zh_hallucination"
+    if 5 <= max_toks <= 12 and zh_cjk >= max(40, max_toks * 5 + 10):
+        return "zh_hallucination"
+    return None
+
+
+def _has_adjacent_zh_duplication(
+    idx: int,
+    batch: list[AsrSentence],
+    raw_mapped: dict[int, tuple[str, str]],
+) -> bool:
+    """Detect short English fragments whose Chinese text was copied from a neighboring segment."""
+    sent = batch[idx]
+    if _CJK_CHAR_RE.search(sent.text):
+        return False
+    en_raw, zh_raw = raw_mapped[idx]
+    src_toks = _CONTENT_TOKEN_RE.findall(sent.text)
+    en_toks = _CONTENT_TOKEN_RE.findall(en_raw)
+    if max(len(src_toks), len(en_toks)) > 2:
+        return False
+    cur_cjk = _CJK_CHAR_RE.findall(zh_raw)
+    if len(cur_cjk) < 8:
+        return False
+
+    cur_set = set(cur_cjk)
+    src_lower = {t.lower() for t in src_toks}
+    for nb in (idx - 1, idx + 1):
+        if 0 <= nb < len(batch) and nb in raw_mapped:
+            nb_toks = {t.lower() for t in _CONTENT_TOKEN_RE.findall(batch[nb].text)}
+            if len(nb_toks) < 4:
+                continue
+            if src_lower and len(src_lower & nb_toks) / len(src_lower) >= 0.5 and len(nb_toks) <= 5:
+                continue
+            nb_cjk = _CJK_CHAR_RE.findall(raw_mapped[nb][1])
+            if len(nb_cjk) < 8:
+                continue
+            overlap = len(cur_set & set(nb_cjk)) / max(1, len(cur_set))
+            seq_ratio = difflib.SequenceMatcher(None, "".join(cur_cjk), "".join(nb_cjk)).ratio()
+            if overlap >= 0.60 and seq_ratio >= 0.45:
+                return True
+    return False
+
+
 def validate_translated_batch(
     batch: list[AsrSentence],
     raw_mapped: dict[int, tuple[str, str]],
@@ -587,6 +670,9 @@ def validate_translated_batch(
                 reasons.append(f"editorial_placeholder@{idx}")
             if _RAW_MARKUP_RE.search(zh_raw):
                 reasons.append(f"markup_or_latex@{idx}")
+            bad_cjk = _find_non_simplified_cjk(zh_raw, allowed_chars=set(_CJK_CHAR_RE.findall(sent.text)))
+            if bad_cjk:
+                reasons.append(f"non_simplified_cjk@{idx}({''.join(bad_cjk[:4])})")
             continue
 
         if not en_raw.strip() or not zh_raw.strip():
@@ -605,7 +691,11 @@ def validate_translated_batch(
         if len(zh_raw.strip()) > max(120, int(src_len * 2.5)) and len(zh_raw.strip()) > max(120, int(en_len * 2.5)):
             reasons.append(f"length_explosion@{idx}")
 
-        if len(_WORD_CHAR_RE.findall(sent.text)) >= 2 and len(_WORD_CHAR_RE.findall(zh_raw)) == 0:
+        if (
+            len(_WORD_CHAR_RE.findall(sent.text)) >= 2
+            and len(_WORD_CHAR_RE.findall(zh_raw)) == 0
+            and not _is_standalone_function_word(sent.text)
+        ):
             reasons.append(f"punctuation_stub@{idx}")
 
         if (
@@ -620,6 +710,15 @@ def validate_translated_batch(
 
         if _RAW_MARKUP_RE.search(en_raw) or _RAW_MARKUP_RE.search(zh_raw):
             reasons.append(f"markup_or_latex@{idx}")
+
+        bad_cjk = _find_non_simplified_cjk(zh_raw, allowed_chars=set(_CJK_CHAR_RE.findall(sent.text)))
+        if bad_cjk:
+            reasons.append(f"non_simplified_cjk@{idx}({''.join(bad_cjk[:4])})")
+
+        if _check_zh_hallucination(sent.text, en_raw, zh_raw):
+            reasons.append(f"zh_hallucination@{idx}")
+        elif _has_adjacent_zh_duplication(idx, batch, raw_mapped):
+            reasons.append(f"zh_adjacent_dup@{idx}")
 
         align_issue = _check_en_alignment(sent.text, en_raw)
         if align_issue in ("hallucination", "collapse", "severe_drift"):
@@ -646,11 +745,17 @@ def _has_fatal_item_defect(sent: AsrSentence, en_raw: str, zh_raw: str) -> bool:
     src_len = max(20, len(sent.text.strip()))
     if len(zh_raw.strip()) > max(120, int(src_len * 2.5)):
         return True
-    if len(_WORD_CHAR_RE.findall(sent.text)) >= 2 and len(_WORD_CHAR_RE.findall(zh_raw)) == 0:
+    if (
+        len(_WORD_CHAR_RE.findall(sent.text)) >= 2
+        and len(_WORD_CHAR_RE.findall(zh_raw)) == 0
+        and (zh_only or not _is_standalone_function_word(sent.text))
+    ):
         return True
     if not sent.text.lstrip().startswith("["):
         if _EDITORIAL_BRACKET_RE.match(zh_raw.strip()) or (not zh_only and _EDITORIAL_BRACKET_RE.match(en_raw.strip())):
             return True
+    if not zh_only and _check_zh_hallucination(sent.text, en_raw, zh_raw) is not None:
+        return True
     if not zh_only and _check_en_alignment(sent.text, en_raw) in ("hallucination", "collapse", "severe_drift"):
         return True
     return False
@@ -698,17 +803,21 @@ class LLMTranslator:
             "Strict output rules:\n"
             "1. Preserve EVERY input index 0..N-1 strictly 1-to-1. NEVER merge, split, shift, skip, or reorder items.\n"
             "2. Keep each segment locally self-contained within its own time slot: NEVER move a phrase from segment i+1 "
-            "into segment i in a way that leaves segment i+1 as bare punctuation or an empty stub.\n"
+            "into segment i in a way that leaves segment i+1 as bare punctuation or an empty stub, AND NEVER pull, "
+            "anticipate, or duplicate content from segment i+1 or i-1 into a short 1-2 word fragment (for standalone "
+            "connectors like 'That.' or 'And.', translate minimally as '即……', '那么', '以及', or '……').\n"
             "3. 'en': if the segment is spoken primarily in Chinese (including Chinese with occasional English "
             "technical terms), set 'en' to \"\" (empty string) and do NOT translate Chinese speech into English. "
             "Only when the segment is spoken in English (or English-dominant), output faithful, cleaned spoken English "
             "matching what the lecturer said aloud (fix ASR typos, homophones such as 'Sir.' -> 'So,', punctuation, "
             "and technical terms; keep spoken English natural without converting spoken math words into LaTeX or "
             "symbolic formulas).\n"
-            "4. 'zh': for Chinese-spoken segments, refine ASR typos/homophones and punctuation into clean Simplified "
-            "Chinese; for English-spoken segments, provide natural, concise, accurate Simplified Chinese translation "
-            "for fast lecture watching. Express formulas and symbols using plain text and readable Unicode symbols "
-            "ONLY (e.g. λ², √(4L/C), cos(ωt + φ), A = P J P⁻¹, dx/dt).\n"
+            "4. 'zh': ALWAYS use standard Mainland Simplified Chinese ONLY (strictly forbid Traditional Chinese "
+            "characters such as '標準'/'電場', variant forms, or rare homoglyph typos). For Chinese-spoken segments, "
+            "refine ASR typos/homophones and punctuation into clean Simplified Chinese; for English-spoken segments, "
+            "provide natural, concise, accurate Simplified Chinese translation for fast lecture watching. Express "
+            "formulas and symbols using plain text and readable Unicode symbols ONLY (e.g. λ², √(4L/C), "
+            "cos(ωt + φ), A = P J P⁻¹, dx/dt).\n"
             "5. STRICTLY FORBIDDEN in both 'en' and 'zh': any Markdown (**, *, __, `), any LaTeX ($, $$, \\frac, "
             "\\sqrt, \\lambda, backslashes), any thinking/reasoning commentary ('等等', 'PPT OCR', '讲师说的是'), any "
             "translator notes ('（注：...）', '(Note: ...)'), and any editorial placeholders such as "
@@ -780,7 +889,7 @@ class LLMTranslator:
             model=self.model,
             messages=messages,
             response_format={"type": "json_object"},
-            temperature=0.2,
+            temperature=0.1 if not correction_hint else 0.2,
             extra_body={"enable_thinking": self.enable_thinking},
         )
         content = resp.choices[0].message.content or ""
@@ -821,8 +930,9 @@ class LLMTranslator:
                     f"Previous response failed validation ({', '.join(reasons[:5])}). "
                     f"Output ALL indices 0..{len(batch) - 1} strictly 1-to-1; for Chinese-spoken segments set 'en' to "
                     "\"\" and output refined 'zh' only; for English-spoken segments keep English faithful to spoken "
-                    "words and translate into concise Simplified Chinese with Unicode symbols only; "
-                    "forbid LaTeX, Markdown, CoT, translator notes, or [Background noise] tags."
+                    "words and translate into concise standard Mainland Simplified Chinese ONLY (no Traditional Chinese "
+                    "or rare variant characters) with Unicode symbols only; never copy or anticipate adjacent segments "
+                    "into a short fragment; forbid LaTeX, Markdown, CoT, translator notes, or [Background noise] tags."
                 )
                 logger.warning(
                     "LLM translation batch (size=%d) validation failed on attempt %d: %s",
