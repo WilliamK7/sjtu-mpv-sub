@@ -7,6 +7,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import yaml
 from fastapi.testclient import TestClient
@@ -23,10 +24,14 @@ from sjtu_mpv_sub.pipeline import (
     format_timestamp_mmss,
     is_pos_covered,
     make_session_key,
+    merge_dedup_asr,
+    merge_dedup_cues,
     merge_ranges,
+    select_core_chunk_sentences,
     subtract_ranges,
 )
 from sjtu_mpv_sub.server import create_app, should_idle_exit
+from sjtu_mpv_sub.translator import LLMTranslator
 
 
 class FakeProc:
@@ -92,7 +97,7 @@ def _patch_fake_pipeline_media(monkeypatch, *, duration_sec: float) -> None:
             ppt_slices=segment.ppt_slices,
         )
 
-    async def fake_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0):
+    async def fake_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0, **_kwargs):
         output_audio.parent.mkdir(parents=True, exist_ok=True)
         output_audio.write_bytes(b"ID3fake")
         return output_audio
@@ -276,7 +281,7 @@ def test_api_courses_and_progressive_play_with_cache_hit(tmp_path, monkeypatch) 
         async def transcribe_chunk(self, audio_path, language_hints, **_kwargs):
             nonlocal asr_calls
             asr_calls += 1
-            return [AsrSentence(start_ms=500, end_ms=2000, text=f"Chunk line {asr_calls}")]
+            return [AsrSentence(start_ms=10000, end_ms=12000, text=f"Chunk line {asr_calls}")]
 
         async def close(self):
             return None
@@ -384,7 +389,7 @@ def test_pipeline_handles_silent_chunk_zero_and_reloads_on_chunk_one(tmp_path, m
         async def transcribe_chunk(self, audio_path, language_hints, **_kwargs):
             if audio_path.name == "chunk_000.mp3":
                 return []
-            return [AsrSentence(start_ms=1000, end_ms=3000, text="Lecture begins now.")]
+            return [AsrSentence(start_ms=10000, end_ms=12000, text="Lecture begins now.")]
 
         async def close(self):
             return None
@@ -461,7 +466,7 @@ def test_pipeline_stops_background_chunks_and_preserves_incremental_cache_on_mpv
     procs: list[FakeProc] = []
     extract_calls: list[float] = []
 
-    async def tracking_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0):
+    async def tracking_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0, **_kwargs):
         extract_calls.append(start_sec)
         seen_spans.append((start_sec, duration_sec))
         output_audio.parent.mkdir(parents=True, exist_ok=True)
@@ -529,14 +534,14 @@ def test_pipeline_stops_background_chunks_and_preserves_incremental_cache_on_mpv
             time.sleep(0.05)
 
         assert status["state"] == "canceled"
-        assert len(seen_spans) == 2  # Chunk 0 (0-100s) finished, chunk 1 canceled, chunk 2 never started.
+        assert len(seen_spans) == 2  # Chunk 0 (0-90s) finished, chunk 1 canceled, chunk 2 never started.
         meta_path = tmp_path / "data" / "cache" / "tecl_890_5003" / "meta.json"
         assert meta_path.exists()
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         assert meta["complete"] is False
-        assert meta["covered_ranges_ms"] == [[0, 100000]]
+        assert meta["covered_ranges_ms"] == [[0, 90000]]
 
-        # Re-launching resumes from 100s without re-transcribing 0-100s!
+        # Re-launching resumes from 90s (fetching with 8s left overlap at 82s) without re-transcribing 0-90s!
         extract_calls.clear()
         job2 = client.post("/api/play", json=payload).json()
         assert job2["job_id"] != job1["job_id"]
@@ -546,7 +551,7 @@ def test_pipeline_stops_background_chunks_and_preserves_incremental_cache_on_mpv
                 break
             time.sleep(0.05)
         assert status2["state"] == "canceled"
-        assert extract_calls[0] == 100.0  # Skipped cached 0-100s!
+        assert extract_calls[0] == 82.0  # Skipped cached 0-90s while keeping 8s overlap!
 
 
 def test_pipeline_instant_launch_auto_seeks_and_preempts_on_manual_seek(tmp_path, monkeypatch) -> None:
@@ -557,7 +562,7 @@ def test_pipeline_instant_launch_auto_seeks_and_preempts_on_manual_seek(tmp_path
     extracted_spans: list[tuple[float, float]] = []
     ipcs: list[FakeIpcBase] = []
 
-    async def fake_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0):
+    async def fake_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0, **_kwargs):
         events.append(f"extract:{start_sec:.1f}:{duration_sec:.1f}")
         extracted_spans.append((start_sec, duration_sec))
         output_audio.parent.mkdir(parents=True, exist_ok=True)
@@ -642,11 +647,11 @@ def test_pipeline_instant_launch_auto_seeks_and_preempts_on_manual_seek(tmp_path
         assert events[0] == "mpv_launched"  # mpv opened BEFORE detect & ASR!
         assert ipcs[0].seeks == [1460.0]
 
-        # First chunk starts at 1460.0s (24:20) with urgent duration 100s, never touching 0..1460s!
-        assert extracted_spans[0] == (1460.0, 100.0)
+        # First chunk starts at 1460.0s (24:20) with 90s core + 15s right overlap, never touching 0..1460s!
+        assert extracted_spans[0] == (1460.0, 105.0)
         assert all(start >= 1460.0 for start, _dur in extracted_spans)
-        # Urgent preemption carved a 100s micro-chunk around 4200s (4198s..4298s)!
-        assert any(4195.0 <= start <= 4205.0 and dur == 100.0 for start, dur in extracted_spans)
+        # Urgent preemption carved a padded 90s micro-chunk around 4200s (4190s..4303s)!
+        assert any(4188.0 <= start <= 4195.0 and dur == 113.0 for start, dur in extracted_spans)
 
         # HUD received detecting, transcribing, and completed phases.
         phases = [h["phase"] for h in ipcs[0].hud_states]
@@ -667,7 +672,7 @@ def test_pipeline_normal_playback_during_detect_does_not_cancel_auto_seek(tmp_pa
     extracted_starts: list[float] = []
     ipcs: list[FakeIpcBase] = []
 
-    async def tracking_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0):
+    async def tracking_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0, **_kwargs):
         extracted_starts.append(start_sec)
         output_audio.parent.mkdir(parents=True, exist_ok=True)
         output_audio.write_bytes(b"ID3fake")
@@ -758,7 +763,7 @@ def test_pipeline_genuine_manual_seek_during_detect_cancels_auto_seek(tmp_path, 
     ipcs: list[FakeIpcBase] = []
     detector_canceled = False
 
-    async def tracking_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0):
+    async def tracking_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0, **_kwargs):
         extracted_starts.append(start_sec)
         output_audio.parent.mkdir(parents=True, exist_ok=True)
         output_audio.write_bytes(b"ID3fake")
@@ -854,7 +859,7 @@ def test_pipeline_respects_watch_later_and_mpv_user_cancel(tmp_path, monkeypatch
     extracted_starts: list[float] = []
     ipcs: list[FakeIpcBase] = []
 
-    async def tracking_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0):
+    async def tracking_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0, **_kwargs):
         extracted_starts.append(start_sec)
         output_audio.parent.mkdir(parents=True, exist_ok=True)
         output_audio.write_bytes(b"ID3fake")
@@ -936,7 +941,7 @@ def test_pipeline_respects_watch_later_and_mpv_user_cancel(tmp_path, monkeypatch
 
         meta = json.loads((tmp_path / "data" / "cache" / "tecl_893_5006" / "meta.json").read_text(encoding="utf-8"))
         assert meta["complete"] is False
-        assert meta["covered_ranges_ms"] == [[1800000, 1900000]]
+        assert meta["covered_ranges_ms"] == [[1800000, 1890000]]
 
 
 def test_api_cancel_job_endpoint(tmp_path, monkeypatch) -> None:
@@ -1085,3 +1090,335 @@ def test_pipeline_sends_plain_ppt_ocr_to_asr_and_structured_context_to_translato
         ppt_ctx = captured_translator[0]["ppt_context"]
         assert "PPT Keywords: Eigenvalue, Matrix" in ppt_ctx
         assert "PPT OCR:\n[10s] Eigenvalue decomposition Ax = lambda x" in ppt_ctx
+
+
+def test_padded_chunk_task_clamps_to_period_and_anchor_bounds() -> None:
+    resolved = [
+        ResolvedSegment(
+            course_id=10,
+            title="P1",
+            video_url="v1",
+            audio_url="a1",
+            separate_audio=False,
+            duration_sec=2000.0,
+            ppt_slices=[],
+        ),
+        ResolvedSegment(
+            course_id=11,
+            title="P2",
+            video_url="v2",
+            audio_url="a2",
+            separate_audio=False,
+            duration_sec=1000.0,
+            ppt_slices=[],
+        ),
+    ]
+    offsets = [0, 2000_000]
+    anchor_ms = 1460_000
+
+    # At anchor_ms: left fetch clamps to anchor_ms, right fetch expands +15s.
+    t0 = build_chunk_task_for_global_span(
+        anchor_ms,
+        90_000,
+        resolved,
+        offsets,
+        index=0,
+        overlap_before_ms=8000,
+        overlap_after_ms=15000,
+        min_fetch_ms=anchor_ms,
+    )
+    assert t0 is not None
+    assert (t0.global_start_ms, t0.global_end_ms) == (1460_000, 1550_000)
+    assert (t0.effective_fetch_global_start_ms, t0.effective_fetch_global_end_ms) == (1460_000, 1565_000)
+    assert t0.effective_fetch_start_sec == 1460.0
+    assert t0.effective_fetch_duration_sec == 105.0
+
+    # At period end: left fetch expands -8s, right fetch clamps to period 0 end (2000s).
+    t1 = build_chunk_task_for_global_span(
+        1950_000,
+        600_000,
+        resolved,
+        offsets,
+        index=1,
+        overlap_before_ms=8000,
+        overlap_after_ms=15000,
+        min_fetch_ms=anchor_ms,
+    )
+    assert t1 is not None
+    assert (t1.global_start_ms, t1.global_end_ms) == (1950_000, 2000_000)
+    assert (t1.effective_fetch_global_start_ms, t1.effective_fetch_global_end_ms) == (1942_000, 2000_000)
+
+    # At period 1 start: left fetch clamps to period 1 start (2000s), right expands +15s.
+    t2 = build_chunk_task_for_global_span(
+        2000_000,
+        600_000,
+        resolved,
+        offsets,
+        index=2,
+        overlap_before_ms=8000,
+        overlap_after_ms=15000,
+        min_fetch_ms=anchor_ms,
+    )
+    assert t2 is not None
+    assert t2.segment_idx == 1
+    assert (t2.effective_fetch_global_start_ms, t2.effective_fetch_global_end_ms) == (2000_000, 2615_000)
+
+
+def test_seam_selection_and_dedup_handles_timestamp_jitter() -> None:
+    chunk0_raw = [
+        AsrSentence(start_ms=85_000, end_ms=88_500, text="Before the seam."),
+        AsrSentence(start_ms=89_500, end_ms=91_300, text="So for M by M matrix we have M factorial terms."),
+    ]
+    sel0, ctx0 = select_core_chunk_sentences(
+        chunk0_raw,
+        0,
+        90_000,
+        has_left_overlap=False,
+        has_right_overlap=True,
+    )
+    assert ctx0 == []
+    assert [s.text for s in sel0] == [
+        "Before the seam.",
+        "So for M by M matrix we have M factorial terms.",
+    ]
+
+    # Chunk 1 sees left-overlap context + slightly jittered copy of the seam sentence.
+    chunk1_raw = [
+        AsrSentence(start_ms=83_000, end_ms=84_800, text="Earlier left context."),
+        AsrSentence(start_ms=85_000, end_ms=88_500, text="Before the seam."),
+        AsrSentence(start_ms=89_100, end_ms=90_900, text="So for m by m matrix, we have m factorial terms"),
+        AsrSentence(start_ms=91_600, end_ms=94_500, text="Like you have this kind of thing."),
+    ]
+    sel1, ctx1 = select_core_chunk_sentences(
+        chunk1_raw,
+        90_000,
+        250_000,
+        has_left_overlap=True,
+        has_right_overlap=False,
+    )
+    assert ctx1 == ["Earlier left context.", "Before the seam."]
+    assert len(sel1) == 2
+
+    merged_asr = merge_dedup_asr(sel0, sel1)
+    assert [s.text for s in merged_asr] == [
+        "Before the seam.",
+        "So for M by M matrix we have M factorial terms.",
+        "Like you have this kind of thing.",
+    ]
+
+    cues0 = [
+        BilingualCue(start_ms=89_500, end_ms=91_300, en="So for M by M matrix we have M factorial terms.", zh="所以M阶矩阵有M!项。")
+    ]
+    cues1 = [
+        BilingualCue(start_ms=89_100, end_ms=90_900, en="So for m by m matrix, we have m factorial terms.", zh="因此对于m×m矩阵，我们有m的阶乘项。"),
+        BilingualCue(start_ms=91_600, end_ms=94_500, en="Like you have this kind of thing.", zh="就像这样。"),
+    ]
+    merged_cues = merge_dedup_cues(cues0, cues1)
+    assert len(merged_cues) == 2
+
+    # Truncated cue gets replaced when incoming copy is >1.35x longer.
+    truncated = [BilingualCue(start_ms=10_000, end_ms=13_000, en="We have", zh="我们有")]
+    fuller = [BilingualCue(start_ms=10_000, end_ms=13_500, en="We have the determinant formula.", zh="我们有这个行列式公式。")]
+    upgraded = merge_dedup_cues(truncated, fuller)
+    assert len(upgraded) == 1
+    assert upgraded[0].en == "We have the determinant formula."
+
+
+def test_pipeline_speech_gap_recovery_retries_local_slice_and_respects_cap(tmp_path, monkeypatch) -> None:
+    cfg = _write_test_config(tmp_path, max_concurrency=1, urgent_burst_concurrency=0)
+    _patch_fake_pipeline_media(monkeypatch, duration_sec=60.0)
+
+    slice_calls: list[tuple[float, float]] = []
+    seen_max_gaps: list[int] = []
+
+    async def fake_detect_gaps(audio_path, sentences, *, core_start_ms, core_end_ms, max_gaps=3, **_kwargs):
+        seen_max_gaps.append(max_gaps)
+        if audio_path.name == "chunk_000.mp3":
+            # Pretend ASR dropped 50..58s inside the chunk.
+            return [(50_000, 58_000)]
+        return []
+
+    async def fake_slice_local(input_audio, start_sec, duration_sec, output_audio, **_kwargs):
+        slice_calls.append((start_sec, duration_sec))
+        output_audio.parent.mkdir(parents=True, exist_ok=True)
+        output_audio.write_bytes(b"ID3gap")
+        return output_audio
+
+    monkeypatch.setattr(pipeline_mod, "detect_uncovered_speech_gaps_async", fake_detect_gaps)
+    monkeypatch.setattr(pipeline_mod, "slice_local_audio_chunk_async", fake_slice_local)
+
+    class GapASR:
+        async def transcribe_chunk(self, audio_path, language_hints, **_kwargs):
+            if "_gap_" in audio_path.name:
+                # Gap slice started at 47s (50s - 3s); missed sentence sits at +3.2s..+7.5s -> 50.2s..54.5s.
+                return [
+                    AsrSentence(start_ms=3200, end_ms=7500, text="Recovered tail sentence."),
+                ]
+            return [
+                AsrSentence(start_ms=1000, end_ms=4000, text="Opening sentence."),
+            ]
+
+        async def close(self):
+            return None
+
+    class FakeTranslator:
+        async def refine_and_translate(self, sentences, **_kwargs):
+            return [
+                BilingualCue(start_ms=s.start_ms, end_ms=s.end_ms, en=s.text, zh=f"译:{s.text}")
+                for s in sentences
+            ]
+
+        async def close(self):
+            return None
+
+    def build_test_pipeline(config: AppConfig, root: Path, on_mpv_started):
+        return LecturePipeline(
+            config=config,
+            root_dir=root,
+            asr_factory=lambda _c: GapASR(),
+            translator_factory=lambda _c: FakeTranslator(),
+            mpv_launcher=lambda **_kwargs: FakeProc(),
+            ipc_factory=FakeIpcBase,
+            on_mpv_started=on_mpv_started,
+            start_detector=_zero_start_detector,
+        )
+
+    app = create_app(root_dir=tmp_path, config=cfg, pipeline_factory=build_test_pipeline, ephemeral=False)
+    with TestClient(app) as client:
+        payload = {
+            "tecl_id": 897,
+            "course_name": "Linear Algebra",
+            "segments": [
+                {
+                    "course_id": 5010,
+                    "title": "第1节",
+                    "streams": [{"view_num": 5, "url": "https://live.sjtu.edu.cn/5010.mp4?key=1"}],
+                }
+            ],
+        }
+        job = client.post("/api/play", json=payload).json()
+        for _ in range(40):
+            status = client.get(f"/api/jobs/{job['job_id']}").json()
+            if status["state"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+
+        assert status["state"] == "completed"
+        assert seen_max_gaps == [3]
+        assert slice_calls == [(47.0, 13.0)]  # [50-3, min(60, 58+3)] = [47, 60]
+
+        cache_dir = tmp_path / "data" / "cache" / "tecl_897_5010"
+        asr_items = json.loads((cache_dir / "asr.json").read_text(encoding="utf-8"))
+        assert [s["text"] for s in asr_items] == ["Opening sentence.", "Recovered tail sentence."]
+        assert asr_items[1]["start_ms"] == 50200
+        assert asr_items[1]["end_ms"] == 54500
+        ass_text = (cache_dir / "bilingual.ass").read_text(encoding="utf-8-sig")
+        assert "Recovered tail sentence." in ass_text
+
+
+def test_pipeline_concurrent_streaming_flushes_subtitles_without_faking_coverage(tmp_path, monkeypatch) -> None:
+    cfg = _write_test_config(tmp_path, max_concurrency=1, urgent_burst_concurrency=0)
+    cfg.pipeline.translation_batch_size = 2
+    cfg.pipeline.llm_max_concurrency = 2
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(cfg.model_dump(mode="json"), allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    _patch_fake_pipeline_media(monkeypatch, duration_sec=60.0)
+
+    ipcs: list[FakeIpcBase] = []
+    batch0_done = threading.Event()
+    allow_batch1 = threading.Event()
+
+    class FourSentenceASR:
+        async def transcribe_chunk(self, audio_path, language_hints, **_kwargs):
+            return [
+                AsrSentence(start_ms=1000, end_ms=2000, text="First line."),
+                AsrSentence(start_ms=2000, end_ms=3000, text="Second line."),
+                AsrSentence(start_ms=3000, end_ms=4000, text="Third line."),
+                AsrSentence(start_ms=4000, end_ms=5000, text="Fourth line."),
+            ]
+
+        async def close(self):
+            return None
+
+    class StreamingMockCompletions:
+        async def create(self, **kwargs):
+            payload = json.loads(kwargs["messages"][1]["content"])
+            segs = payload["segments"]
+            is_batch1 = any("Third" in s["text"] for s in segs)
+            if is_batch1:
+                await asyncio.to_thread(allow_batch1.wait, 5.0)
+            items = [{"i": s["i"], "en": s["text"], "zh": f"中:{s['text']}"} for s in segs]
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps({"items": items}, ensure_ascii=False)))]
+            )
+
+    def make_ipc(pipe):
+        inst = FakeIpcBase(pipe)
+        ipcs.append(inst)
+        return inst
+
+    real_translator = LLMTranslator(
+        api_key="test",
+        base_url="http://localhost",
+        client=SimpleNamespace(chat=SimpleNamespace(completions=StreamingMockCompletions())),
+    )
+
+    def build_test_pipeline(config: AppConfig, root: Path, on_mpv_started):
+        return LecturePipeline(
+            config=config,
+            root_dir=root,
+            asr_factory=lambda _c: FourSentenceASR(),
+            translator_factory=lambda _c: real_translator,
+            mpv_launcher=lambda **_kwargs: FakeProc(),
+            ipc_factory=make_ipc,
+            on_mpv_started=on_mpv_started,
+            start_detector=_zero_start_detector,
+        )
+
+    cache_dir = tmp_path / "data" / "cache" / "tecl_898_5011"
+    app = create_app(root_dir=tmp_path, config=cfg, pipeline_factory=build_test_pipeline, ephemeral=False)
+    with TestClient(app) as client:
+        payload = {
+            "tecl_id": 898,
+            "course_name": "Streaming Test",
+            "segments": [
+                {
+                    "course_id": 5011,
+                    "title": "第1节",
+                    "streams": [{"view_num": 5, "url": "https://live.sjtu.edu.cn/5011.mp4?key=1"}],
+                }
+            ],
+        }
+        job = client.post("/api/play", json=payload).json()
+
+        # Poll until batch 0 has flushed to bilingual.ass + reloaded mpv while batch 1 is still blocked!
+        for _ in range(80):
+            ass_path = cache_dir / "bilingual.ass"
+            if ass_path.is_file() and "First line." in ass_path.read_text(encoding="utf-8-sig"):
+                if ipcs and ipcs[0].reload_calls >= 1:
+                    batch0_done.set()
+                    break
+            time.sleep(0.05)
+
+        assert batch0_done.is_set()
+        assert ipcs[0].reload_calls >= 1
+        assert not (cache_dir / "meta.json").exists()
+        mid_status = client.get(f"/api/jobs/{job['job_id']}").json()
+        assert mid_status["covered_seconds"] == 0.0
+        assert mid_status["state"] == "playing"
+
+        allow_batch1.set()
+        for _ in range(60):
+            status = client.get(f"/api/jobs/{job['job_id']}").json()
+            if status["state"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+
+        assert status["state"] == "completed"
+        cues = json.loads((cache_dir / "cues.json").read_text(encoding="utf-8"))
+        assert [c["en"] for c in cues] == ["First line.", "Second line.", "Third line.", "Fourth line."]
+        meta = json.loads((cache_dir / "meta.json").read_text(encoding="utf-8"))
+        assert meta["complete"] is True
+        assert meta["covered_ranges_ms"] == [[0, 60000]]

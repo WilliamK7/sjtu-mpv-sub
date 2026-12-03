@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
+import heapq
 import json
 import logging
 import re
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
@@ -761,6 +765,52 @@ def _has_fatal_item_defect(sent: AsrSentence, en_raw: str, zh_raw: str) -> bool:
     return False
 
 
+class AsyncPriorityLimiter:
+    """Async semaphore granting permits to lower numeric priority values first (FIFO within priority)."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = max(1, int(limit))
+        self._active = 0
+        self._seq = 0
+        self._waiters: list[tuple[int, int, asyncio.Future[None]]] = []
+
+    async def _acquire(self, priority: int) -> None:
+        while self._waiters and self._waiters[0][2].done():
+            heapq.heappop(self._waiters)
+        if self._active < self._limit and not self._waiters:
+            self._active += 1
+            return
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        self._seq += 1
+        heapq.heappush(self._waiters, (int(priority), self._seq, fut))
+        try:
+            await fut
+        except BaseException:
+            if not fut.done():
+                fut.cancel()
+            elif not fut.cancelled():
+                self._release()
+            raise
+
+    def _release(self) -> None:
+        while self._waiters:
+            _, _, fut = heapq.heappop(self._waiters)
+            if not fut.done():
+                fut.set_result(None)
+                return
+        self._active = max(0, self._active - 1)
+
+    @asynccontextmanager
+    async def acquire(self, priority: int = 1) -> AsyncIterator[None]:
+        await self._acquire(priority)
+        try:
+            yield
+        finally:
+            self._release()
+
+
 class LLMTranslator:
     """Async batch ASR refiner and bilingual translator via OpenAI-compatible API."""
 
@@ -836,28 +886,69 @@ class LLMTranslator:
         extra_prompt: str = "",
         ppt_context: str = "",
         batch_size: int = 12,
+        initial_prev_context: list[str] | None = None,
+        max_batch_concurrency: int = 1,
+        limiter: AsyncPriorityLimiter | None = None,
+        priority: int = 1,
+        on_batch_done: Callable[[int, list[BilingualCue]], Awaitable[None]] | None = None,
     ) -> list[BilingualCue]:
         """Refine ASR typos with context and produce aligned English+Chinese cues."""
         if not sentences:
             return []
 
         step = max(1, batch_size)
-        cues: list[BilingualCue] = []
-
-        for start in range(0, len(sentences), step):
+        init_ctx = [t for t in (initial_prev_context or []) if t.strip()][-3:]
+        batches: list[tuple[int, list[AsrSentence], list[str]]] = []
+        for batch_idx, start in enumerate(range(0, len(sentences), step)):
             batch = sentences[start : start + step]
-            prev_context = [s.text for s in sentences[max(0, start - 3) : start]]
-            batch_cues = await self._translate_batch(
-                batch,
-                prev_context=prev_context,
-                course_name=course_name,
-                glossary=glossary or [],
-                extra_prompt=extra_prompt,
-                ppt_context=ppt_context,
-            )
-            cues.extend(batch_cues)
+            if start >= 3:
+                prev_context = [s.text for s in sentences[start - 3 : start]]
+            else:
+                local_prev = [s.text for s in sentences[:start]]
+                need = 3 - len(local_prev)
+                prev_context = (init_ctx[-need:] if need > 0 and init_ctx else []) + local_prev
+            batches.append((batch_idx, batch, prev_context))
 
-        return cues
+        results: list[list[BilingualCue] | None] = [None] * len(batches)
+        batch_conc = max(1, int(max_batch_concurrency))
+
+        if batch_conc <= 1 or len(batches) <= 1:
+            for batch_idx, batch, prev_context in batches:
+                batch_cues = await self._translate_batch(
+                    batch,
+                    prev_context=prev_context,
+                    course_name=course_name,
+                    glossary=glossary or [],
+                    extra_prompt=extra_prompt,
+                    ppt_context=ppt_context,
+                    limiter=limiter,
+                    priority=priority,
+                )
+                results[batch_idx] = batch_cues
+                if on_batch_done is not None:
+                    await on_batch_done(batch_idx, batch_cues)
+        else:
+            sem = asyncio.Semaphore(batch_conc)
+
+            async def _run_batch(batch_idx: int, batch: list[AsrSentence], prev_context: list[str]) -> None:
+                async with sem:
+                    batch_cues = await self._translate_batch(
+                        batch,
+                        prev_context=prev_context,
+                        course_name=course_name,
+                        glossary=glossary or [],
+                        extra_prompt=extra_prompt,
+                        ppt_context=ppt_context,
+                        limiter=limiter,
+                        priority=priority,
+                    )
+                    results[batch_idx] = batch_cues
+                    if on_batch_done is not None:
+                        await on_batch_done(batch_idx, batch_cues)
+
+            await asyncio.gather(*(_run_batch(i, b, ctx) for i, b, ctx in batches))
+
+        return [cue for chunk_list in results if chunk_list for cue in chunk_list]
 
     async def _request_batch(
         self,
@@ -869,6 +960,8 @@ class LLMTranslator:
         extra_prompt: str,
         ppt_context: str,
         correction_hint: str = "",
+        limiter: AsyncPriorityLimiter | None = None,
+        priority: int = 1,
     ) -> dict[int, tuple[str, str]]:
         payload: dict[str, Any] = {
             "course_name": course_name,
@@ -885,13 +978,23 @@ class LLMTranslator:
             {"role": "system", "content": self._build_system_prompt()},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ]
-        resp = await self._client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            response_format={"type": "json_object"},
-            temperature=0.1 if not correction_hint else 0.2,
-            extra_body={"enable_thinking": self.enable_thinking},
-        )
+        if limiter is not None:
+            async with limiter.acquire(priority):
+                resp = await self._client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    response_format={"type": "json_object"},
+                    temperature=0.1 if not correction_hint else 0.2,
+                    extra_body={"enable_thinking": self.enable_thinking},
+                )
+        else:
+            resp = await self._client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                response_format={"type": "json_object"},
+                temperature=0.1 if not correction_hint else 0.2,
+                extra_body={"enable_thinking": self.enable_thinking},
+            )
         content = resp.choices[0].message.content or ""
         return parse_llm_items(content)
 
@@ -905,6 +1008,8 @@ class LLMTranslator:
         extra_prompt: str,
         ppt_context: str,
         allow_split: bool = True,
+        limiter: AsyncPriorityLimiter | None = None,
+        priority: int = 1,
     ) -> list[BilingualCue]:
         last_mapped: dict[int, tuple[str, str]] = {}
         last_reasons: list[str] = []
@@ -920,6 +1025,8 @@ class LLMTranslator:
                     extra_prompt=extra_prompt,
                     ppt_context=ppt_context,
                     correction_hint=correction_hint,
+                    limiter=limiter,
+                    priority=priority,
                 )
                 last_mapped = mapped
                 reasons = validate_translated_batch(batch, mapped)
@@ -962,6 +1069,8 @@ class LLMTranslator:
                 extra_prompt=extra_prompt,
                 ppt_context=ppt_context,
                 allow_split=True,
+                limiter=limiter,
+                priority=priority,
             )
             right_ctx = [s.text for s in batch[max(0, mid - 3) : mid]]
             right = await self._translate_batch(
@@ -972,6 +1081,8 @@ class LLMTranslator:
                 extra_prompt=extra_prompt,
                 ppt_context=ppt_context,
                 allow_split=True,
+                limiter=limiter,
+                priority=priority,
             )
             return left + right
 
@@ -989,6 +1100,8 @@ class LLMTranslator:
                         "Translate this single segment directly and concisely without commentary, notes, "
                         "Markdown, or LaTeX."
                     ),
+                    limiter=limiter,
+                    priority=priority,
                 )
                 if not validate_translated_batch(batch, clean_mapped):
                     return self._finalize_cues(batch, clean_mapped)

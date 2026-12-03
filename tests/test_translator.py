@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 
 from sjtu_mpv_sub.models import AsrSentence, PptSlice
 from sjtu_mpv_sub.translator import (
+    AsyncPriorityLimiter,
     LLMTranslator,
     build_ppt_context,
     collect_ppt_ocr_text,
@@ -498,3 +500,116 @@ async def test_llm_translator_single_item_fallback_drops_zh_hallucination_but_pr
         batch_size=1,
     )
     assert rare_cues[0].zh == "陶哲軒教授提出了这一点。"
+
+
+@pytest.mark.asyncio
+async def test_async_priority_limiter_preempts_and_handles_cancellation() -> None:
+    limiter = AsyncPriorityLimiter(1)
+    order: list[str] = []
+
+    held_entered = asyncio.Event()
+    release_held = asyncio.Event()
+
+    async def holder() -> None:
+        async with limiter.acquire(priority=1):
+            held_entered.set()
+            await release_held.wait()
+
+    async def waiter(name: str, priority: int) -> None:
+        async with limiter.acquire(priority=priority):
+            order.append(name)
+
+    t_hold = asyncio.create_task(holder())
+    await held_entered.wait()
+
+    t_bg1 = asyncio.create_task(waiter("bg1", priority=1))
+    t_bg_cancel = asyncio.create_task(waiter("bg_cancel", priority=1))
+    await asyncio.sleep(0)
+    t_urgent = asyncio.create_task(waiter("urgent", priority=0))
+    await asyncio.sleep(0)
+
+    t_bg_cancel.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_bg_cancel
+
+    release_held.set()
+    await asyncio.gather(t_hold, t_bg1, t_urgent)
+    assert order == ["urgent", "bg1"]
+
+    # Ensure no permit leaked after waiter cancellation.
+    async with limiter.acquire(priority=1):
+        order.append("after")
+    assert order == ["urgent", "bg1", "after"]
+
+
+@pytest.mark.asyncio
+async def test_llm_translator_concurrent_streaming_and_initial_prev_context() -> None:
+    import json
+
+    limiter = AsyncPriorityLimiter(2)
+    in_flight = 0
+    peak_in_flight = 0
+    seen_prev_contexts: dict[int, list[str]] = {}
+    streamed_batches: list[int] = []
+
+    class ConcurrentCompletions:
+        async def create(self, **kwargs):
+            nonlocal in_flight, peak_in_flight
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                payload = json.loads(kwargs["messages"][1]["content"])
+                segs = payload["segments"]
+                first_text = segs[0]["text"]
+                batch_idx = 0 if "Zero" in first_text else (1 if "Two" in first_text else 2)
+                seen_prev_contexts[batch_idx] = payload["previous_context_read_only"]
+
+                if batch_idx == 0:
+                    await asyncio.sleep(0.08)
+                elif batch_idx == 2:
+                    await asyncio.sleep(0.04)
+
+                items = [
+                    {"i": s["i"], "en": s["text"], "zh": f"中:{s['text']}"}
+                    for s in segs
+                ]
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps({"items": items}, ensure_ascii=False)))]
+                )
+            finally:
+                in_flight -= 1
+
+    translator = LLMTranslator(
+        api_key="test",
+        base_url="http://localhost",
+        client=SimpleNamespace(chat=SimpleNamespace(completions=ConcurrentCompletions())),
+    )
+
+    sentences = [
+        AsrSentence(start_ms=0, end_ms=1000, text="Zero line."),
+        AsrSentence(start_ms=1000, end_ms=2000, text="One line."),
+        AsrSentence(start_ms=2000, end_ms=3000, text="Two line."),
+        AsrSentence(start_ms=3000, end_ms=4000, text="Three line."),
+        AsrSentence(start_ms=4000, end_ms=5000, text="Four line."),
+    ]
+
+    async def on_done(batch_idx: int, cues) -> None:
+        assert len(cues) >= 1
+        streamed_batches.append(batch_idx)
+
+    cues = await translator.refine_and_translate(
+        sentences,
+        batch_size=2,
+        initial_prev_context=["ctx_drop", "ctx_1", "ctx_2", "ctx_3"],
+        max_batch_concurrency=3,
+        limiter=limiter,
+        priority=0,
+        on_batch_done=on_done,
+    )
+    assert peak_in_flight == 2
+    assert streamed_batches[0] == 1  # Fast batch 1 streamed before slower batch 0!
+    assert set(streamed_batches) == {0, 1, 2}
+    assert seen_prev_contexts[0] == ["ctx_1", "ctx_2", "ctx_3"]
+    assert seen_prev_contexts[1] == ["ctx_3", "Zero line.", "One line."]
+    assert seen_prev_contexts[2] == ["One line.", "Two line.", "Three line."]
+    assert [c.en for c in cues] == [s.text for s in sentences]

@@ -55,12 +55,20 @@ class DashScopeConfig(BaseModel):
 
 
 class PipelineConfig(BaseModel):
+    # Deprecated legacy field kept for backward compatibility with older YAML configs.
     first_chunk_seconds: int = 180
-    chunk_seconds: int = 420
-    urgent_chunk_seconds: int = 100
+    chunk_seconds: int = 600
+    urgent_chunk_seconds: int = 90
+    chunk_overlap_before_seconds: float = 8.0
+    chunk_overlap_after_seconds: float = 15.0
+    chunk_eof_silence_pad_seconds: float = 1.5
     max_concurrency: int = 3
     urgent_burst_concurrency: int = 1
+    llm_max_concurrency: int = 6
     translation_batch_size: int = 12
+    enable_speech_gap_recovery: bool = True
+    speech_gap_min_seconds: float = 5.0
+    speech_gap_max_retries_per_chunk: int = 3
     enable_thumbnails: bool = True
     stop_on_mpv_exit: bool = True
     auto_detect_start: bool = True

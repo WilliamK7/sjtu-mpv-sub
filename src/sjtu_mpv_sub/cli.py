@@ -16,7 +16,7 @@ from sjtu_mpv_sub.config import get_course_preference, get_root_dir, load_config
 from sjtu_mpv_sub.models import AsrSentence, BilingualCue
 from sjtu_mpv_sub.server import run_server
 from sjtu_mpv_sub.subtitle import render_ass, write_ass_atomic
-from sjtu_mpv_sub.translator import LLMTranslator
+from sjtu_mpv_sub.translator import AsyncPriorityLimiter, LLMTranslator
 
 PROTOCOL_SCHEME = "sjtu-mpv"
 
@@ -209,6 +209,8 @@ async def retranslate_session_async(
             max_span_ms=max(60_000, int(config.pipeline.chunk_seconds) * 1000),
             max_items=max(batch_size, batch_size * 3),
         )
+        llm_conc = max(1, int(config.pipeline.llm_max_concurrency))
+        llm_limiter = AsyncPriorityLimiter(llm_conc)
         sem = asyncio.Semaphore(max(1, int(config.pipeline.max_concurrency)))
 
         async def _run_group(idx: int, grp: list[AsrSentence]) -> tuple[int, list[BilingualCue]]:
@@ -220,6 +222,8 @@ async def retranslate_session_async(
                     extra_prompt=extra_prompt,
                     ppt_context="",
                     batch_size=batch_size,
+                    max_batch_concurrency=llm_conc,
+                    limiter=llm_limiter,
                 )
                 return idx, translated
 

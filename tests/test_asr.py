@@ -14,7 +14,12 @@ from sjtu_mpv_sub.asr import (
     build_instant_vocabulary,
 )
 from sjtu_mpv_sub.config import load_config, resolve_tool_paths
-from sjtu_mpv_sub.media import extract_audio_chunk
+from sjtu_mpv_sub.media import (
+    detect_uncovered_speech_gaps,
+    extract_audio_chunk,
+    slice_local_audio_chunk,
+)
+from sjtu_mpv_sub.models import AsrSentence
 from sjtu_mpv_sub.server import is_server_already_running
 from sjtu_mpv_sub.translator import LLMTranslator
 
@@ -316,6 +321,140 @@ def test_extract_audio_chunk_produces_valid_mp3(tmp_path) -> None:
     assert streams[0]["codec_name"] == "mp3"
     assert int(streams[0]["sample_rate"]) == 16000
     assert int(streams[0]["channels"]) == 1
+
+
+def test_extract_audio_chunk_eof_silence_pad_and_local_slice(tmp_path) -> None:
+    cfg = load_config(tmp_path)
+    tools = resolve_tool_paths(cfg)
+    ffmpeg_exe = tools.get("ffmpeg")
+    ffprobe_exe = tools.get("ffprobe")
+    if not ffmpeg_exe or not ffprobe_exe:
+        pytest.skip("ffmpeg/ffprobe not available")
+
+    src_mp4 = tmp_path / "src_4s.mp4"
+    padded_mp3 = tmp_path / "padded.mp3"
+    local_slice_mp3 = tmp_path / "local_slice.mp3"
+
+    subprocess.run(
+        [ffmpeg_exe, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=4.0", "-c:a", "aac", "-y", str(src_mp4)],
+        check=True,
+    )
+    extract_audio_chunk(
+        str(src_mp4),
+        1.0,
+        2.0,
+        padded_mp3,
+        ffmpeg_path=ffmpeg_exe,
+        eof_silence_pad_sec=1.5,
+    )
+    probe_padded = subprocess.run(
+        [ffprobe_exe, "-v", "error", "-show_entries", "format=duration", "-of", "json", str(padded_mp3)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    padded_dur = float(json.loads(probe_padded.stdout)["format"]["duration"])
+    assert 3.3 <= padded_dur <= 3.7
+
+    slice_local_audio_chunk(
+        padded_mp3,
+        0.5,
+        1.0,
+        local_slice_mp3,
+        eof_silence_pad_sec=1.0,
+        ffmpeg_path=ffmpeg_exe,
+    )
+    probe_slice = subprocess.run(
+        [ffprobe_exe, "-v", "error", "-show_entries", "format=duration", "-of", "json", str(local_slice_mp3)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    slice_dur = float(json.loads(probe_slice.stdout)["format"]["duration"])
+    assert 1.85 <= slice_dur <= 2.25
+
+
+def test_detect_uncovered_speech_gaps_distinguishes_silence_from_missed_speech(tmp_path) -> None:
+    cfg = load_config(tmp_path)
+    tools = resolve_tool_paths(cfg)
+    ffmpeg_exe = tools.get("ffmpeg")
+    if not ffmpeg_exe:
+        pytest.skip("ffmpeg not available")
+
+    # Build a 16s MP3:
+    # 0..4s speech tone (-12dB), 4..10s silence, 10..14.5s missed speech tone (-12dB), 14.5..16s silence.
+    mixed_mp3 = tmp_path / "mixed.mp3"
+    subprocess.run(
+        [
+            ffmpeg_exe,
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4:sample_rate=16000,volume=0.25",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=16000:cl=mono:d=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=520:duration=4.5:sample_rate=16000,volume=0.25",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=16000:cl=mono:d=1.5",
+            "-filter_complex",
+            "[0:a][1:a][2:a][3:a]concat=n=4:v=0:a=1[out]",
+            "-map",
+            "[out]",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "48k",
+            "-y",
+            str(mixed_mp3),
+        ],
+        check=True,
+    )
+
+    covered_intro = [AsrSentence(start_ms=0, end_ms=4000, text="Covered intro speech.")]
+    gaps = detect_uncovered_speech_gaps(
+        mixed_mp3,
+        covered_intro,
+        core_start_ms=0,
+        core_end_ms=16000,
+        min_gap_ms=5000,
+        ffmpeg_path=ffmpeg_exe,
+    )
+    assert len(gaps) == 1
+    ga, gb = gaps[0]
+    assert 9800 <= ga <= 10400
+    assert 14000 <= gb <= 14800
+
+    # When both speech intervals are covered, the 4..10s silence must NOT trigger recovery.
+    both_covered = [
+        AsrSentence(start_ms=0, end_ms=4000, text="Covered intro speech."),
+        AsrSentence(start_ms=10000, end_ms=14500, text="Covered trailing speech."),
+    ]
+    assert (
+        detect_uncovered_speech_gaps(
+            mixed_mp3,
+            both_covered,
+            core_start_ms=0,
+            core_end_ms=16000,
+            min_gap_ms=5000,
+            ffmpeg_path=ffmpeg_exe,
+        )
+        == []
+    )
+
+    # Pure silence or corrupt/missing file degrades cleanly to [].
+    corrupt_mp3 = tmp_path / "corrupt.mp3"
+    corrupt_mp3.write_bytes(b"ID3fake")
+    assert detect_uncovered_speech_gaps(corrupt_mp3, [], core_start_ms=0, core_end_ms=16000, ffmpeg_path=ffmpeg_exe) == []
+    assert detect_uncovered_speech_gaps(mixed_mp3, [], core_start_ms=0, core_end_ms=16000, ffmpeg_path="nonexistent-ffmpeg") == []
 
 
 @pytest.mark.asyncio

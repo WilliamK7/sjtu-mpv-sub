@@ -56,7 +56,7 @@ subtitle:
 
     monkeypatch.setattr(pipeline_mod, "resolve_segment_tracks_async", fake_resolve)
 
-    async def fake_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0):
+    async def fake_extract(audio_url, start_sec, duration_sec, output_audio, referer="", ffmpeg_path="ffmpeg", timeout=120.0, **_kwargs):
         output_audio.parent.mkdir(parents=True, exist_ok=True)
         output_audio.write_bytes(b"ID3")
         return output_audio

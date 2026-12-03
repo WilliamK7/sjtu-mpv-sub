@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import logging
 import math
+import re
 import shutil
 import subprocess
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
@@ -32,8 +34,10 @@ from sjtu_mpv_sub.config import (
 from sjtu_mpv_sub.media import (
     ResolvedSegment,
     detect_lecture_start_async,
+    detect_uncovered_speech_gaps_async,
     extract_audio_chunk_async,
     resolve_segment_tracks_async,
+    slice_local_audio_chunk_async,
 )
 from sjtu_mpv_sub.models import (
     AsrSentence,
@@ -55,7 +59,12 @@ from sjtu_mpv_sub.mpv_controller import (
     write_edl,
 )
 from sjtu_mpv_sub.subtitle import render_ass, write_ass_atomic
-from sjtu_mpv_sub.translator import LLMTranslator, collect_ppt_ocr_text, collect_ppt_window
+from sjtu_mpv_sub.translator import (
+    AsyncPriorityLimiter,
+    LLMTranslator,
+    collect_ppt_ocr_text,
+    collect_ppt_window,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +81,27 @@ class ChunkTask(BaseModel):
     period_offset_ms: int
     global_start_ms: int = 0
     global_end_ms: int = 0
+    fetch_start_sec: float | None = None
+    fetch_duration_sec: float | None = None
+    fetch_global_start_ms: int | None = None
+    fetch_global_end_ms: int | None = None
     ppt_slices: list[PptSlice]
+
+    @property
+    def effective_fetch_start_sec(self) -> float:
+        return self.start_sec if self.fetch_start_sec is None else self.fetch_start_sec
+
+    @property
+    def effective_fetch_duration_sec(self) -> float:
+        return self.duration_sec if self.fetch_duration_sec is None else self.fetch_duration_sec
+
+    @property
+    def effective_fetch_global_start_ms(self) -> int:
+        return self.global_start_ms if self.fetch_global_start_ms is None else self.fetch_global_start_ms
+
+    @property
+    def effective_fetch_global_end_ms(self) -> int:
+        return self.global_end_ms if self.fetch_global_end_ms is None else self.fetch_global_end_ms
 
 
 def sort_segments(segments: list[SegmentInput]) -> list[SegmentInput]:
@@ -246,6 +275,10 @@ def build_chunk_task_for_global_span(
     segment_offsets_ms: list[int],
     index: int,
     clamp_end_ms: int | None = None,
+    *,
+    overlap_before_ms: int = 0,
+    overlap_after_ms: int = 0,
+    min_fetch_ms: int | None = None,
 ) -> ChunkTask | None:
     """Build a single-segment ChunkTask starting at global start_ms, never crossing periods."""
     if not segments or len(segments) != len(segment_offsets_ms):
@@ -273,8 +306,19 @@ def build_chunk_task_for_global_span(
         if end_ms - actual_start < 100:
             return None
 
+        left_floor = (
+            max(seg_start, min_fetch_ms)
+            if (min_fetch_ms is not None and actual_start >= min_fetch_ms)
+            else seg_start
+        )
+        fetch_start_ms = max(left_floor, actual_start - max(0, int(overlap_before_ms)))
+        fetch_end_ms = min(seg_end, end_ms + max(0, int(overlap_after_ms)))
+
         local_start_sec = max(0.0, (actual_start - seg_start) / 1000.0)
         duration_sec = max(0.1, (end_ms - actual_start) / 1000.0)
+        fetch_start_sec = max(0.0, (fetch_start_ms - seg_start) / 1000.0)
+        fetch_duration_sec = max(0.1, (fetch_end_ms - fetch_start_ms) / 1000.0)
+
         return ChunkTask(
             index=index,
             segment_idx=seg_idx,
@@ -285,9 +329,142 @@ def build_chunk_task_for_global_span(
             period_offset_ms=seg_start,
             global_start_ms=actual_start,
             global_end_ms=end_ms,
+            fetch_start_sec=fetch_start_sec,
+            fetch_duration_sec=fetch_duration_sec,
+            fetch_global_start_ms=fetch_start_ms,
+            fetch_global_end_ms=fetch_end_ms,
             ppt_slices=seg.ppt_slices,
         )
     return None
+
+
+_TimedItemT = TypeVar("_TimedItemT", AsrSentence, BilingualCue)
+
+
+def _normalize_dedup_text(text: str) -> str:
+    return re.sub(r"[\W_]+", "", (text or "").lower())
+
+
+def _is_duplicate_timed_text(
+    a_start: int,
+    a_end: int,
+    a_text: str,
+    b_start: int,
+    b_end: int,
+    b_text: str,
+) -> bool:
+    """Return True when two timed subtitle/ASR segments represent the same spoken utterance."""
+    na = _normalize_dedup_text(a_text)
+    nb = _normalize_dedup_text(b_text)
+    if not na or not nb:
+        return False
+
+    overlap_ms = max(0, min(a_end, b_end) - max(a_start, b_start))
+    min_dur = max(1, min(a_end - a_start, b_end - b_start))
+    overlap_ratio = overlap_ms / float(min_dur)
+    sim = 1.0 if na == nb else difflib.SequenceMatcher(None, na, nb).ratio()
+
+    if overlap_ratio >= 0.55 and (sim >= 0.45 or min_dur <= 1200):
+        return True
+    if overlap_ratio >= 0.25 and sim >= 0.72:
+        return True
+    if abs(a_start - b_start) <= 1500 and abs(a_end - b_end) <= 1500 and sim >= 0.85:
+        return True
+    return False
+
+
+def select_core_chunk_sentences(
+    global_sentences: list[AsrSentence],
+    core_start_ms: int,
+    core_end_ms: int,
+    *,
+    has_left_overlap: bool,
+    has_right_overlap: bool,
+    seam_margin_ms: int = 1200,
+) -> tuple[list[AsrSentence], list[str]]:
+    """Select core + seam-straddling sentences from a padded chunk and return preceding left context."""
+    ordered = sorted(global_sentences, key=lambda s: (s.start_ms, s.end_ms))
+    left_context: list[str] = []
+    selected: list[AsrSentence] = []
+
+    for sent in ordered:
+        mid = (sent.start_ms + sent.end_ms) // 2
+        in_core = core_start_ms <= mid < core_end_ms
+        left_seam = (
+            (not has_left_overlap and sent.end_ms > core_start_ms and mid < core_start_ms)
+            or (
+                has_left_overlap
+                and sent.end_ms > core_start_ms
+                and (core_start_ms - seam_margin_ms) <= mid < core_start_ms
+            )
+        )
+        right_seam = (
+            (not has_right_overlap and sent.start_ms < core_end_ms and mid >= core_end_ms)
+            or (
+                has_right_overlap
+                and sent.start_ms < core_end_ms
+                and core_end_ms <= mid <= (core_end_ms + seam_margin_ms)
+            )
+        )
+        if in_core or left_seam or right_seam:
+            selected.append(sent)
+        elif mid < core_start_ms and sent.text.strip():
+            left_context.append(sent.text)
+
+    return selected, left_context[-3:]
+
+
+def _merge_dedup_items(
+    existing: list[_TimedItemT],
+    incoming: list[_TimedItemT],
+    *,
+    is_dup: Callable[[_TimedItemT, _TimedItemT], bool],
+    norm_len: Callable[[_TimedItemT], int],
+) -> list[_TimedItemT]:
+    merged = list(existing)
+    for inc in incoming:
+        match_idx: int | None = None
+        for idx, old in enumerate(merged):
+            if old.end_ms < inc.start_ms - 3000 or old.start_ms > inc.end_ms + 3000:
+                continue
+            if is_dup(old, inc):
+                match_idx = idx
+                break
+        if match_idx is None:
+            merged.append(inc)
+        else:
+            old = merged[match_idx]
+            if norm_len(inc) > norm_len(old) * 1.35:
+                merged[match_idx] = inc
+    merged.sort(key=lambda item: (item.start_ms, item.end_ms))
+    return merged
+
+
+def merge_dedup_asr(existing: list[AsrSentence], incoming: list[AsrSentence]) -> list[AsrSentence]:
+    """Merge ASR sentences while deduplicating overlapping seam utterances."""
+    return _merge_dedup_items(
+        existing,
+        incoming,
+        is_dup=lambda a, b: _is_duplicate_timed_text(a.start_ms, a.end_ms, a.text, b.start_ms, b.end_ms, b.text),
+        norm_len=lambda s: len(_normalize_dedup_text(s.text)),
+    )
+
+
+def _cues_are_duplicate(a: BilingualCue, b: BilingualCue) -> bool:
+    if a.en.strip() and b.en.strip():
+        if _is_duplicate_timed_text(a.start_ms, a.end_ms, a.en, b.start_ms, b.end_ms, b.en):
+            return True
+    return _is_duplicate_timed_text(a.start_ms, a.end_ms, a.zh, b.start_ms, b.end_ms, b.zh)
+
+
+def merge_dedup_cues(existing: list[BilingualCue], incoming: list[BilingualCue]) -> list[BilingualCue]:
+    """Merge bilingual cues while deduplicating overlapping seam utterances."""
+    return _merge_dedup_items(
+        existing,
+        incoming,
+        is_dup=_cues_are_duplicate,
+        norm_len=lambda c: len(_normalize_dedup_text(c.en or c.zh)),
+    )
 
 
 def _write_json(path: Path, data: Any) -> None:
@@ -492,6 +669,17 @@ class LecturePipeline:
                 elif meta.get("complete") is True:
                     # Legacy cache without covered_ranges_ms means whole lecture was covered.
                     covered_ranges = [(0, total_duration_ms)]
+
+                # Drop orphaned mid-chunk streamed cues from a previous interrupted run.
+                if meta.get("complete") is not True and all_cues:
+                    if covered_ranges:
+                        all_cues = [
+                            c
+                            for c in all_cues
+                            if is_pos_covered((c.start_ms + c.end_ms) // 2, covered_ranges, tolerance_ms=1200)
+                        ]
+                    else:
+                        all_cues = []
 
             # Cache hit check: refresh EDLs (fresh signed keys) and reuse cached bilingual subtitles.
             if not req.force_retranscribe and meta.get("complete") is True and sub_path.is_file():
@@ -795,27 +983,64 @@ class LecturePipeline:
             asr_provider = self._asr_factory(self.config)
             translator = self._translator_factory(self.config)
             merge_lock = asyncio.Lock()
+            reload_lock = asyncio.Lock()
+            flush_seq = 0
+            reloaded_seq = 0
+            last_stream_reload_ts = 0.0
 
-            async def process_single_chunk(task: ChunkTask) -> tuple[list[AsrSentence], list[BilingualCue]]:
+            overlap_before_ms = max(0, int(round(self.config.pipeline.chunk_overlap_before_seconds * 1000.0)))
+            overlap_after_ms = max(0, int(round(self.config.pipeline.chunk_overlap_after_seconds * 1000.0)))
+            eof_pad_sec = max(0.0, float(self.config.pipeline.chunk_eof_silence_pad_seconds))
+            llm_concurrency = max(1, int(self.config.pipeline.llm_max_concurrency))
+            llm_limiter = AsyncPriorityLimiter(llm_concurrency)
+            gap_recovery_enabled = bool(self.config.pipeline.enable_speech_gap_recovery)
+            gap_min_ms = max(1000, int(round(self.config.pipeline.speech_gap_min_seconds * 1000.0)))
+            gap_max_retries = max(0, int(self.config.pipeline.speech_gap_max_retries_per_chunk))
+
+            async def _maybe_reload_subtitles(*, force: bool = False) -> None:
+                nonlocal reloaded_seq, last_stream_reload_ts
+                if mpv_proc.poll() is not None:
+                    return
+                async with reload_lock:
+                    target_seq = flush_seq
+                    if target_seq <= reloaded_seq:
+                        return
+                    if not force and reloaded_seq > 0 and (time.monotonic() - last_stream_reload_ts) < 0.6:
+                        return
+                    await asyncio.to_thread(ipc.reload_subtitles)
+                    reloaded_seq = target_seq
+                    last_stream_reload_ts = time.monotonic()
+
+            async def process_single_chunk(
+                task: ChunkTask,
+                is_urgent: bool,
+            ) -> tuple[list[AsrSentence], list[BilingualCue], bool]:
+                nonlocal all_cues, flush_seq
                 audio_path = temp_dir / f"chunk_{task.index:03d}.mp3"
                 try:
+                    fetch_start_sec = task.effective_fetch_start_sec
+                    fetch_duration_sec = task.effective_fetch_duration_sec
+                    fetch_global_start_ms = task.effective_fetch_global_start_ms
+                    fetch_global_end_ms = task.effective_fetch_global_end_ms
+
                     await extract_audio_chunk_async(
                         task.audio_url,
-                        task.start_sec,
-                        task.duration_sec,
+                        fetch_start_sec,
+                        fetch_duration_sec,
                         audio_path,
                         referer=self.config.pipeline.referer,
                         ffmpeg_path=ffmpeg_path,
+                        eof_silence_pad_sec=eof_pad_sec,
                     )
                     ppt_keywords, ppt_ctx = collect_ppt_window(
                         task.ppt_slices,
-                        task.start_sec,
-                        task.start_sec + task.duration_sec,
+                        fetch_start_sec,
+                        fetch_start_sec + fetch_duration_sec,
                     )
                     asr_ppt_ocr = collect_ppt_ocr_text(
                         task.ppt_slices,
-                        task.start_sec,
-                        task.start_sec + task.duration_sec,
+                        fetch_start_sec,
+                        fetch_start_sec + fetch_duration_sec,
                     )
                     hotwords = build_instant_vocabulary(course_pref.glossary, ppt_keywords)
                     asr_context = build_asr_context_messages(req.course_name, asr_ppt_ocr)
@@ -826,33 +1051,146 @@ class LecturePipeline:
                         hotwords=hotwords or None,
                         context_messages=asr_context or None,
                     )
-                    translated = await translator.refine_and_translate(
-                        sentences,
-                        course_name=req.course_name,
-                        glossary=course_pref.glossary,
-                        extra_prompt=course_pref.extra_prompt,
-                        ppt_context=ppt_ctx,
-                        batch_size=self.config.pipeline.translation_batch_size,
-                    )
-                    base_offset_ms = task.period_offset_ms + int(round(task.start_sec * 1000.0))
-                    global_asr = [
+
+                    if gap_recovery_enabled and gap_max_retries > 0:
+                        local_core_start_ms = max(0, task.global_start_ms - fetch_global_start_ms)
+                        local_core_end_ms = max(
+                            local_core_start_ms,
+                            task.global_end_ms - fetch_global_start_ms,
+                        )
+                        gaps = await detect_uncovered_speech_gaps_async(
+                            audio_path,
+                            sentences,
+                            core_start_ms=local_core_start_ms,
+                            core_end_ms=local_core_end_ms,
+                            min_gap_ms=gap_min_ms,
+                            max_gaps=gap_max_retries,
+                            ffmpeg_path=ffmpeg_path,
+                        )
+                        if gaps:
+                            fetch_dur_ms = max(100, int(round(fetch_duration_sec * 1000.0)))
+                            for gap_idx, (ga, gb) in enumerate(gaps):
+                                rec_start_ms = max(0, ga - 3000)
+                                rec_end_ms = min(fetch_dur_ms, gb + 3000)
+                                rec_dur_sec = max(0.1, (rec_end_ms - rec_start_ms) / 1000.0)
+                                gap_audio_path = temp_dir / f"chunk_{task.index:03d}_gap_{gap_idx}.mp3"
+                                try:
+                                    await slice_local_audio_chunk_async(
+                                        audio_path,
+                                        rec_start_ms / 1000.0,
+                                        rec_dur_sec,
+                                        gap_audio_path,
+                                        eof_silence_pad_sec=eof_pad_sec,
+                                        ffmpeg_path=ffmpeg_path,
+                                    )
+                                    gap_local_start = fetch_start_sec + (rec_start_ms / 1000.0)
+                                    gap_local_end = gap_local_start + rec_dur_sec
+                                    gap_kw, _ = collect_ppt_window(task.ppt_slices, gap_local_start, gap_local_end)
+                                    gap_ocr = collect_ppt_ocr_text(task.ppt_slices, gap_local_start, gap_local_end)
+                                    gap_sents = await asr_provider.transcribe_chunk(
+                                        gap_audio_path,
+                                        self.config.dashscope.asr_language_hints,
+                                        vocabulary_id=course_pref.vocabulary_id,
+                                        hotwords=build_instant_vocabulary(course_pref.glossary, gap_kw) or None,
+                                        context_messages=build_asr_context_messages(req.course_name, gap_ocr) or None,
+                                    )
+                                    shifted_gap = [
+                                        AsrSentence(
+                                            start_ms=rec_start_ms + gs.start_ms,
+                                            end_ms=rec_start_ms + gs.end_ms,
+                                            text=gs.text,
+                                        )
+                                        for gs in gap_sents
+                                        if (rec_start_ms + gs.end_ms) >= (ga - 500)
+                                        and (rec_start_ms + gs.start_ms) <= (gb + 500)
+                                    ]
+                                    if shifted_gap:
+                                        sentences = merge_dedup_asr(sentences, shifted_gap)
+                                        logger.info(
+                                            "Job %s chunk %d recovered %d ASR sentence(s) in speech gap %d..%dms",
+                                            job.job_id,
+                                            task.index,
+                                            len(shifted_gap),
+                                            ga,
+                                            gb,
+                                        )
+                                finally:
+                                    gap_audio_path.unlink(missing_ok=True)
+
+                    global_raw = [
                         AsrSentence(
-                            start_ms=base_offset_ms + sent.start_ms,
-                            end_ms=base_offset_ms + sent.end_ms,
+                            start_ms=fetch_global_start_ms + sent.start_ms,
+                            end_ms=fetch_global_start_ms + sent.end_ms,
                             text=sent.text,
                         )
                         for sent in sentences
                     ]
-                    global_cues = [
-                        BilingualCue(
-                            start_ms=base_offset_ms + cue.start_ms,
-                            end_ms=base_offset_ms + cue.end_ms,
-                            en=cue.en,
-                            zh=cue.zh,
+                    selected_asr, left_context = select_core_chunk_sentences(
+                        global_raw,
+                        task.global_start_ms,
+                        task.global_end_ms,
+                        has_left_overlap=(fetch_global_start_ms < task.global_start_ms),
+                        has_right_overlap=(fetch_global_end_ms > task.global_end_ms),
+                    )
+
+                    to_translate_asr: list[AsrSentence] = []
+                    extra_left_ctx = list(left_context)
+                    async with merge_lock:
+                        for sent in selected_asr:
+                            mid = (sent.start_ms + sent.end_ms) // 2
+                            outside_core = mid < task.global_start_ms or mid >= task.global_end_ms
+                            if outside_core and any(
+                                not (old.end_ms < sent.start_ms - 3000 or old.start_ms > sent.end_ms + 3000)
+                                and _is_duplicate_timed_text(
+                                    old.start_ms,
+                                    old.end_ms,
+                                    old.text,
+                                    sent.start_ms,
+                                    sent.end_ms,
+                                    sent.text,
+                                )
+                                for old in all_asr
+                            ):
+                                if mid < task.global_start_ms and sent.text.strip():
+                                    extra_left_ctx.append(sent.text)
+                                continue
+                            to_translate_asr.append(sent)
+                    extra_left_ctx = extra_left_ctx[-3:]
+
+                    streamed_any = False
+
+                    async def _on_batch_done(batch_idx: int, batch_cues: list[BilingualCue]) -> None:
+                        nonlocal all_cues, flush_seq, streamed_any
+                        if not batch_cues:
+                            return
+                        if stop_on_exit and mpv_proc.poll() is not None:
+                            return
+                        async with merge_lock:
+                            all_cues = merge_dedup_cues(all_cues, batch_cues)
+                            write_ass_atomic(sub_path, render_ass(all_cues, self.config.subtitle))
+                            _write_json(cues_path, [c.model_dump(mode="json") for c in all_cues])
+                            streamed_any = True
+                            flush_seq += 1
+                        await _maybe_reload_subtitles(force=(batch_idx == 0))
+
+                    translated = (
+                        await translator.refine_and_translate(
+                            to_translate_asr,
+                            course_name=req.course_name,
+                            glossary=course_pref.glossary,
+                            extra_prompt=course_pref.extra_prompt,
+                            ppt_context=ppt_ctx,
+                            batch_size=self.config.pipeline.translation_batch_size,
+                            initial_prev_context=extra_left_ctx,
+                            max_batch_concurrency=llm_concurrency,
+                            limiter=llm_limiter,
+                            priority=0 if is_urgent else 1,
+                            on_batch_done=_on_batch_done,
                         )
-                        for cue in translated
-                    ]
-                    return global_asr, global_cues
+                        if to_translate_asr
+                        else []
+                    )
+                    return selected_asr, translated, streamed_any
                 finally:
                     audio_path.unlink(missing_ok=True)
 
@@ -900,6 +1238,9 @@ class LecturePipeline:
                             segment_offsets_ms,
                             next_chunk_idx,
                             clamp_end_ms=gap_end,
+                            overlap_before_ms=overlap_before_ms,
+                            overlap_after_ms=overlap_after_ms,
+                            min_fetch_ms=anchor_ms,
                         )
                         if task is not None:
                             next_chunk_idx += 1
@@ -918,6 +1259,9 @@ class LecturePipeline:
                         segment_offsets_ms,
                         next_chunk_idx,
                         clamp_end_ms=gap_end,
+                        overlap_before_ms=overlap_before_ms,
+                        overlap_after_ms=overlap_after_ms,
+                        min_fetch_ms=anchor_ms,
                     )
                     if task is not None:
                         next_chunk_idx += 1
@@ -933,6 +1277,9 @@ class LecturePipeline:
                         segment_offsets_ms,
                         next_chunk_idx,
                         clamp_end_ms=gap_end,
+                        overlap_before_ms=overlap_before_ms,
+                        overlap_after_ms=overlap_after_ms,
+                        min_fetch_ms=anchor_ms,
                     )
                     if task is not None:
                         next_chunk_idx += 1
@@ -941,28 +1288,18 @@ class LecturePipeline:
                 return None
 
             async def _run_worker(task: ChunkTask, is_urgent: bool) -> None:
-                nonlocal covered_ranges, worker_error, all_cues, all_asr
+                nonlocal covered_ranges, worker_error, all_cues, all_asr, flush_seq
                 try:
-                    chunk_asr, chunk_cues = await process_single_chunk(task)
+                    chunk_asr, chunk_cues, streamed_any = await process_single_chunk(task, is_urgent)
                     if stop_on_exit and mpv_proc.poll() is not None:
                         return
                     async with merge_lock:
                         g_start = task.global_start_ms
                         g_end = task.global_end_ms
                         if chunk_asr:
-                            all_asr = [
-                                s
-                                for s in all_asr
-                                if not (g_start <= ((s.start_ms + s.end_ms) // 2) < g_end)
-                            ]
-                            all_asr.extend(chunk_asr)
-                        if chunk_cues:
-                            all_cues = [
-                                c
-                                for c in all_cues
-                                if not (g_start <= ((c.start_ms + c.end_ms) // 2) < g_end)
-                            ]
-                            all_cues.extend(chunk_cues)
+                            all_asr = merge_dedup_asr(all_asr, chunk_asr)
+                        if not streamed_any and chunk_cues:
+                            all_cues = merge_dedup_cues(all_cues, chunk_cues)
                         covered_ranges = merge_ranges([*covered_ranges, (g_start, g_end)], gap_tolerance_ms=500)
                         job.chunks_done += 1
                         job.chunks_total = _estimate_total_chunks()
@@ -975,9 +1312,10 @@ class LecturePipeline:
                             lecture_start_val=lecture_start_sec,
                             chunks_total_val=job.chunks_total,
                         )
+                        if not streamed_any and chunk_cues:
+                            flush_seq += 1
                     if mpv_proc.poll() is None:
-                        if chunk_cues or all_cues:
-                            await asyncio.to_thread(ipc.reload_subtitles)
+                        await _maybe_reload_subtitles(force=True)
                         if is_urgent and (task.global_start_ms - 5000) <= focus_ms <= (task.global_end_ms + 30_000):
                             await asyncio.to_thread(ipc.show_osd, "✓ 当前位置字幕已加载", 1800)
                         remaining_in_flight = {k: v for k, v in in_flight.items() if k != task.index}

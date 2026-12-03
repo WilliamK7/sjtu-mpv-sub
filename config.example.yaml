@@ -34,12 +34,18 @@ dashscope:
   llm_proxy: ""
 
 pipeline:
-  first_chunk_seconds: 180
-  chunk_seconds: 420
-  urgent_chunk_seconds: 100
+  chunk_seconds: 600
+  urgent_chunk_seconds: 90
+  chunk_overlap_before_seconds: 8.0
+  chunk_overlap_after_seconds: 15.0
+  chunk_eof_silence_pad_seconds: 1.5
   max_concurrency: 3
   urgent_burst_concurrency: 1
+  llm_max_concurrency: 6
   translation_batch_size: 12
+  enable_speech_gap_recovery: true
+  speech_gap_min_seconds: 5.0
+  speech_gap_max_retries_per_chunk: 3
   enable_thumbnails: true
   stop_on_mpv_exit: true
   auto_detect_start: true
