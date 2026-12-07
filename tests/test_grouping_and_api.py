@@ -1422,3 +1422,127 @@ def test_pipeline_concurrent_streaming_flushes_subtitles_without_faking_coverage
         meta = json.loads((cache_dir / "meta.json").read_text(encoding="utf-8"))
         assert meta["complete"] is True
         assert meta["covered_ranges_ms"] == [[0, 60000]]
+
+
+def test_pipeline_focuses_mpv_window_on_cache_miss_cache_hit_and_errors(tmp_path, monkeypatch) -> None:
+    cfg = _write_test_config(tmp_path, max_concurrency=1, urgent_burst_concurrency=0)
+    _patch_fake_pipeline_media(monkeypatch, duration_sec=200.0)
+
+    events: list[str] = []
+    focus_calls: list[tuple[object, float]] = []
+    should_raise = False
+
+    class EventIpc(FakeIpcBase):
+        def seek_absolute(self, seconds: float) -> bool:
+            events.append(f"seek:{seconds}")
+            return super().seek_absolute(seconds)
+
+        def show_osd(self, text: str, duration_ms: int = 3000) -> bool:
+            events.append(f"osd:{text}")
+            return super().show_osd(text, duration_ms)
+
+    class SimpleASR:
+        async def transcribe_chunk(self, audio_path, language_hints, **_kwargs):
+            return [AsrSentence(start_ms=500, end_ms=2000, text="Hello class.")]
+
+        async def close(self):
+            return None
+
+    class SimpleTranslator:
+        async def refine_and_translate(self, sentences, **_kwargs):
+            return [BilingualCue(start_ms=s.start_ms, end_ms=s.end_ms, en=s.text, zh="同学们好。") for s in sentences]
+
+        async def close(self):
+            return None
+
+    def fake_focuser(proc, *, timeout: float = 8.0) -> bool:
+        focus_calls.append((proc, timeout))
+        events.append(f"focus:{timeout}")
+        if should_raise:
+            raise RuntimeError("boom")
+        return True
+
+    def build_test_pipeline(config: AppConfig, root: Path, on_mpv_started):
+        return LecturePipeline(
+            config=config,
+            root_dir=root,
+            asr_factory=lambda _c: SimpleASR(),
+            translator_factory=lambda _c: SimpleTranslator(),
+            mpv_launcher=lambda **_kwargs: FakeProc(),
+            ipc_factory=EventIpc,
+            on_mpv_started=on_mpv_started,
+            start_detector=_zero_start_detector,
+            window_focuser=fake_focuser,
+        )
+
+    app = create_app(root_dir=tmp_path, config=cfg, pipeline_factory=build_test_pipeline, ephemeral=False)
+    cache_dir = tmp_path / "data" / "cache" / "tecl_899_5012"
+    payload = {
+        "tecl_id": 899,
+        "course_name": "Focus Pipeline Test",
+        "segments": [
+            {
+                "course_id": 5012,
+                "title": "第1节",
+                "streams": [{"view_num": 5, "url": "https://live.sjtu.edu.cn/5012.mp4?key=1"}],
+            }
+        ],
+    }
+
+    with TestClient(app) as client:
+        # 1) Cache miss -> focuser called with timeout=5.0
+        job1 = client.post("/api/play", json=payload).json()
+        for _ in range(60):
+            st1 = client.get(f"/api/jobs/{job1['job_id']}").json()
+            if st1["state"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+        assert st1["state"] == "completed"
+        assert st1["cache_hit"] is False
+        assert len(focus_calls) == 1
+        assert focus_calls[0][1] == 5.0
+
+        # 2) Cache hit without saved lecture_start_sec (>15s) -> focuser called with timeout=10.0
+        events.clear()
+        job2 = client.post("/api/play", json=payload).json()
+        for _ in range(60):
+            st2 = client.get(f"/api/jobs/{job2['job_id']}").json()
+            if st2["state"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+        assert st2["state"] == "completed"
+        assert st2["cache_hit"] is True
+        assert len(focus_calls) == 2
+        assert focus_calls[1][1] == 10.0
+
+        # 3) Cache hit with saved lecture_start_sec > 15s -> focuser called BEFORE seek & show_osd
+        meta_path = cache_dir / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["lecture_start_sec"] = 120.0
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        events.clear()
+        job3 = client.post("/api/play", json=payload).json()
+        for _ in range(60):
+            st3 = client.get(f"/api/jobs/{job3['job_id']}").json()
+            if st3["state"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+        assert st3["state"] == "completed"
+        assert st3["cache_hit"] is True
+        assert len(focus_calls) == 3
+        assert focus_calls[2][1] == 5.0
+        assert events[0] == "focus:5.0"
+        assert events[1] == "seek:120.0"
+        assert events[2].startswith("osd:")
+
+        # 4) Exception inside window_focuser must never fail the job
+        should_raise = True
+        job4 = client.post("/api/play", json=payload).json()
+        for _ in range(60):
+            st4 = client.get(f"/api/jobs/{job4['job_id']}").json()
+            if st4["state"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+        assert st4["state"] == "completed"
+        assert len(focus_calls) == 4

@@ -53,6 +53,7 @@ from sjtu_mpv_sub.mpv_controller import (
     MpvIpcClient,
     build_edl,
     build_mpv_pipe_path,
+    focus_process_window,
     get_hud_script_path,
     get_thumb_script_path,
     launch_mpv,
@@ -491,6 +492,7 @@ class LecturePipeline:
         start_detector: Callable[..., Awaitable[float]] | None = None,
         hud_script_path: Path | None = None,
         thumb_script_path: Path | None = None,
+        window_focuser: Callable[..., bool] = focus_process_window,
     ) -> None:
         self.config = config
         self.root_dir = root_dir
@@ -507,6 +509,7 @@ class LecturePipeline:
             if thumb_script_path is not None
             else (get_thumb_script_path() if config.pipeline.enable_thumbnails else None)
         )
+        self._window_focuser = window_focuser
 
     @staticmethod
     def _default_asr_factory(cfg: AppConfig) -> ASRProvider:
@@ -528,6 +531,17 @@ class LecturePipeline:
             proxy=cfg.dashscope.llm_proxy,
             enable_thinking=cfg.dashscope.llm_enable_thinking,
         )
+
+    async def _focus_mpv_window(self, proc: Any, *, timeout: float) -> bool:
+        """Best-effort focus activation for the launched mpv window without failing the job."""
+        poll_fn = getattr(proc, "poll", None)
+        if callable(poll_fn) and poll_fn() is not None:
+            return False
+        try:
+            return bool(await asyncio.to_thread(self._window_focuser, proc, timeout=timeout))
+        except Exception as exc:
+            logger.debug("Failed to bring mpv window to foreground: %s", exc)
+            return False
 
     async def run_job(self, job: JobStatus, req: PlayRequest) -> None:
         """Execute a full playback job, updating JobStatus in place."""
@@ -705,6 +719,7 @@ class LecturePipeline:
                 if saved_lecture_start_sec is not None and saved_lecture_start_sec > 15.0:
                     ipc = self._ipc_factory(pipe_path)
                     ready = await asyncio.to_thread(ipc.wait_ready, 10.0)
+                    await self._focus_mpv_window(proc, timeout=5.0)
                     if ready and proc.poll() is None:
                         cur_pos = await asyncio.to_thread(ipc.get_time_pos)
                         if cur_pos is None or cur_pos <= 5.0:
@@ -714,6 +729,8 @@ class LecturePipeline:
                                 f"命中缓存，已跳至开课点 {format_timestamp_mmss(saved_lecture_start_sec)}",
                                 3500,
                             )
+                else:
+                    await self._focus_mpv_window(proc, timeout=10.0)
 
                 job.cache_hit = True
                 job.mpv_launched = True
@@ -755,6 +772,7 @@ class LecturePipeline:
 
             ipc = self._ipc_factory(pipe_path)
             await asyncio.to_thread(ipc.wait_ready, 10.0)
+            await self._focus_mpv_window(mpv_proc, timeout=5.0)
 
             job.mpv_launched = True
             job.state = "playing"
