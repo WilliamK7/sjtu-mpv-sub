@@ -278,6 +278,17 @@ _SUB_MAP = {
     "x": "ₓ",
 }
 
+_SUP_BRACED_RE = re.compile(r"\^\{([^{}]+)\}")
+_SUP_PAREN_RE = re.compile(r"(?<=[^\s^])\^\(([^()]+)\)")
+_SUP_BARE_RE = re.compile(
+    r"(?<=[^\s^])\^([+-]?(?:[0-9]+(?![0-9]|\.[0-9])|[ni](?![A-Za-z0-9_])))"
+)
+_SUB_BRACED_RE = re.compile(r"_\{([^{}]+)\}")
+_SUB_BARE_NUM_RE = re.compile(r"(?<=[^\s_])_([0-9]+)(?![0-9_]|\.[0-9])")
+_SUB_BARE_ALPHA_RE = re.compile(
+    r"(?<![A-Za-z_])([A-Za-zα-ωΑ-Ω][\u0300-\u036f]?'?)_(ij|ji|ik|ki|jk|kj|mn|nm|ii|jj|kk|mm|nn|[ijkmn])(?![A-Za-z0-9_])"
+)
+
 
 def _simple_token(expr: str) -> bool:
     trimmed = expr.strip()
@@ -291,10 +302,18 @@ def _wrap_atom(expr: str) -> str:
     return trimmed if _simple_token(trimmed) else f"({trimmed})"
 
 
+def _try_convert_script(body: str, table: dict[str, str]) -> str | None:
+    compact = re.sub(r"\s*([+\-=])\s*", r"\1", body.strip())
+    if compact and all(ch in table for ch in compact):
+        return "".join(table[ch] for ch in compact)
+    return None
+
+
 def _convert_script(prefix: str, body: str, table: dict[str, str]) -> str:
+    converted = _try_convert_script(body, table)
+    if converted is not None:
+        return converted
     clean = body.strip()
-    if clean and all(ch in table for ch in clean):
-        return "".join(table[ch] for ch in clean)
     if len(clean) == 1:
         return f"{prefix}{clean}"
     return f"{prefix}({clean})"
@@ -349,10 +368,15 @@ def _clean_latex_expr(expr: str, *, inside_math: bool) -> str:
         if s == prev:
             break
 
-    s = re.sub(r"\^\{([^{}]+)\}", lambda m: _convert_script("^", m.group(1), _SUP_MAP), s)
-    s = re.sub(r"\^([0-9ni])", lambda m: _SUP_MAP[m.group(1)], s)
-    s = re.sub(r"_\{([^{}]+)\}", lambda m: _convert_script("_", m.group(1), _SUB_MAP), s)
-    s = re.sub(r"_([0-9ijkmn])", lambda m: _SUB_MAP[m.group(1)], s)
+    s = _SUP_BRACED_RE.sub(lambda m: _convert_script("^", m.group(1), _SUP_MAP), s)
+    s = _SUP_PAREN_RE.sub(lambda m: _try_convert_script(m.group(1), _SUP_MAP) or m.group(0), s)
+    s = _SUP_BARE_RE.sub(lambda m: "".join(_SUP_MAP[ch] for ch in m.group(1)), s)
+    s = _SUB_BRACED_RE.sub(lambda m: _convert_script("_", m.group(1), _SUB_MAP), s)
+    s = _SUB_BARE_NUM_RE.sub(lambda m: "".join(_SUB_MAP[ch] for ch in m.group(1)), s)
+    s = _SUB_BARE_ALPHA_RE.sub(
+        lambda m: m.group(1) + "".join(_SUB_MAP[ch] for ch in m.group(2)),
+        s,
+    )
 
     if inside_math:
         s = s.replace("{", "").replace("}", "")

@@ -72,6 +72,26 @@ def test_sanitize_subtitle_text_cleans_latex_markdown_and_control_chars() -> Non
     assert sanitize_subtitle_text("Set {x | x > 0} and \\{1, 2\\}") == "Set {x | x > 0} and {1, 2}"
 
 
+def test_sanitize_subtitle_text_handles_multi_char_scripts_and_preserves_identifiers() -> None:
+    assert sanitize_subtitle_text("那么我们就知道有 2^10 个地址。", is_zh=True) == "那么我们就知道有 2¹⁰ 个地址。"
+    assert (
+        sanitize_subtitle_text("$2^10$, 2^{10}, 2^(10), 2^(n - 1), 10^-3, P^-1, 2^-n, 2^10-1, 2^10.")
+        == "2¹⁰, 2¹⁰, 2¹⁰, 2ⁿ⁻¹, 10⁻³, P⁻¹, 2⁻ⁿ, 2¹⁰-1, 2¹⁰."
+    )
+    assert (
+        sanitize_subtitle_text("10^2.5, 10^12.5, 10^-12.5, 2^num, e^ix, 2^n_bits, e^(iωt), A ^ 1")
+        == "10^2.5, 10^12.5, 10^-12.5, 2^num, e^ix, 2^n_bits, e^(iωt), A ^ 1"
+    )
+    assert (
+        sanitize_subtitle_text("x_10, log_2(1024), 1010_2, c_1x_1(t), R_1^2, δ_ij, A_ii, 2x_n, x_{2n + 1}")
+        == "x₁₀, log₂(1024), 1010₂, c₁x₁(t), R₁², δᵢⱼ, Aᵢᵢ, 2xₙ, x₂ₙ₊₁"
+    )
+    assert (
+        sanitize_subtitle_text("V_in, V_min, V_max, data_in, reset_n, foo_10_bar, x_12.5, ECE2150J_C13")
+        == "V_in, V_min, V_max, data_in, reset_n, foo_10_bar, x_12.5, ECE2150J_C13"
+    )
+
+
 def test_validate_translated_batch_catches_defects_and_ignores_cjk_src_for_drift() -> None:
     batch = [
         AsrSentence(start_ms=0, end_ms=1000, text="We have real and repeated roots"),
